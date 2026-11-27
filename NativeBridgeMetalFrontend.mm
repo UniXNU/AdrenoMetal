@@ -59,6 +59,7 @@ extern "C" void sys_dcache_flush(void *start, size_t length);
 
 static NmbDevice *gDevice;
 static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
+static char gPhase1LoaderPath[PATH_MAX]; // immortal POD copy for atexit/background phase1 flushes
 static id gDeviceObject;
 static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
 static std::atomic<uint64_t> gFrameNumber{0};
@@ -5457,7 +5458,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   }
  }
  gDevice=nmb_device_open(loader,cache);
- if(loader)gLoaderPath=loader;
+ if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
    gFrameTransport=(bool (*)(uint32_t,const void *,uint32_t))dlsym(library,"tu_darwin_frame_diagnostic");
@@ -5694,13 +5695,24 @@ static unsigned threadCpuTop(ThreadCpu *top,unsigned max,uint64_t *totalUs,uint6
  return n;
 }
 // Serialized bounded OBS-5 / Phase-1 ring + correlation-ring writer.
-static std::mutex gPhase1SampleMutex;
+// All statics touched here are trivial POD / PTHREAD_MUTEX_INITIALIZER so C++ LIFO atexit teardown
+// can never destroy mutex/buffers/paths before native_bridge_metal_phase1_flush() or the observer runs.
+static pthread_mutex_t gPhase1SampleMutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t gPhase1LastSeq = 0;
+static char gPhase1CorrPath[PATH_MAX];
+static uint8_t gPhase1CorrBuf[40 + 4096 * 88];
 
-static void writeAtomicFile(const std::string &path,const void *data,size_t bytes,mode_t mode) {
- if(path.empty() || !data || !bytes)return;
- const std::string tmp=path+".tmp";
- int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,mode);
+struct Phase1PthreadGuard {
+ pthread_mutex_t *m;
+ explicit Phase1PthreadGuard(pthread_mutex_t *lock) : m(lock) { pthread_mutex_lock(m); }
+ ~Phase1PthreadGuard() { pthread_mutex_unlock(m); }
+};
+
+static void writeAtomicFile(const char *path,const void *data,size_t bytes,mode_t mode) {
+ if(!path || !*path || !data || !bytes)return;
+ char tmp[PATH_MAX];
+ if(snprintf(tmp,sizeof tmp,"%s.tmp",path)>=(int)sizeof tmp)return;
+ int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,mode);
  if(fd<0)return;
  size_t done=0;
  const uint8_t *src=static_cast<const uint8_t *>(data);
@@ -5711,8 +5723,8 @@ static void writeAtomicFile(const std::string &path,const void *data,size_t byte
   done+=(size_t)n;
  }
  close(fd);
- if(done==bytes) rename(tmp.c_str(),path.c_str());
- else unlink(tmp.c_str());
+ if(done==bytes) rename(tmp,path);
+ else unlink(tmp);
 }
 
 extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
@@ -5721,12 +5733,11 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
  constexpr size_t pageLength=sizeof("RT3 ff ffffffffffffffff ffffffffffffffff ffffffffffffffff")-1;
  static_assert(pageLength<90 && (16+16+13+12+4+2)*(pageLength+1)+128<slotBytes);
  if(!gPhase1 || !gDevice)return;
- std::lock_guard<std::mutex> lock(gPhase1SampleMutex);
+ Phase1PthreadGuard lock(&gPhase1SampleMutex);
  if(sequence<=gPhase1LastSeq) sequence=gPhase1LastSeq+1;
  gPhase1LastSeq=sequence;
 
  static int fd=-1;
- static std::string corrPath;
  static mode_t fileMode=0600;
  if(fd<0) {
   const char *outEnv=getenv("SHENG_PHASE1_OUT");
@@ -5752,7 +5763,7 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    struct stat st={};
    if(!fstat(candidate,&st) && S_ISREG(st.st_mode) && st.st_nlink==1 && st.st_uid==geteuid() && !ftruncate(candidate,0)) {
     fd=candidate;
-    corrPath=root+corrName;
+    snprintf(gPhase1CorrPath,sizeof gPhase1CorrPath,"%s%s",root.c_str(),corrName.c_str());
     os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 file %{public}s",path.c_str());
     break;
    }
@@ -5763,8 +5774,8 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
  using CorrSnapshot=uint32_t (*)(void *,uint32_t,uint64_t *,uint64_t *);
  static Snapshot snapshotTu1=nullptr, snapshotTu2=nullptr;
  static CorrSnapshot snapshotCorr=nullptr;
- if(!snapshotTu1 && !gLoaderPath.empty()) {
-  if(void *h=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)) {
+ if(!snapshotTu1 && gPhase1LoaderPath[0]) {
+  if(void *h=dlopen(gPhase1LoaderPath,RTLD_NOW|RTLD_NOLOAD)) {
    snapshotTu1=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_snapshot");
    snapshotTu2=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_v2_snapshot");
    snapshotCorr=(CorrSnapshot)dlsym(h,"tu_darwin_phase1_corr_snapshot");
@@ -5805,11 +5816,10 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    if(n<=0)break;
    done+=(size_t)n;
   }
-  if(snapshotCorr && !corrPath.empty()) {
-   static std::vector<uint8_t> corrBuf(40 + 4096 * 88);
+  if(snapshotCorr && gPhase1CorrPath[0]) {
    uint64_t totalW=0, dropped=0;
-   const uint32_t nbytes=snapshotCorr(corrBuf.data(),(uint32_t)corrBuf.size(),&totalW,&dropped);
-   if(nbytes>=40) writeAtomicFile(corrPath,corrBuf.data(),nbytes,fileMode);
+   const uint32_t nbytes=snapshotCorr(gPhase1CorrBuf,(uint32_t)sizeof gPhase1CorrBuf,&totalW,&dropped);
+   if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
   }
   if(done==slotBytes)return;
  }
@@ -5820,7 +5830,7 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
  }
 }
 
-extern "C" void native_bridge_metal_phase1_flush(void) {
+extern "C" __attribute__((visibility("default"))) void native_bridge_metal_phase1_flush(void) {
  native_bridge_metal_phase1_sample(0);
 }
 // The telemetry table the plugin streams to the kernel's log: newline-separated rows of at most 90 characters. The kernel keeps the

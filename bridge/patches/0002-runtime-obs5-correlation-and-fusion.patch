@@ -10,22 +10,6 @@ index 780110d8a..75aceaab0 100644
          building.count(Metric::Passes);
          Ok(BlitCommandEncoder {
              command_buffer: self.clone(),
-diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index f98dd9116..2c0f15688 100644
---- a/crates/metal2vulkan-runtime/src/buffer.rs
-+++ b/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -701,6 +701,11 @@ pub(crate) trait BufferObject {
-         self.object().id
-     }
- 
-+    /// Its backing memory block id.
-+    fn block_id(&self) -> BlockId {
-+        self.object().block.memory.id
-+    }
-+
-     /// The memory it lies in, as the copies over buffers track it (`crate::over`): its bytes of
-     /// the block the consumer placed it in (of a Managed buffer, the block of its bytes).
-     fn span(&self) -> Span {
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
 index 93a9b4438..1f7ad1f14 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
@@ -97,7 +81,7 @@ index 93a9b4438..1f7ad1f14 100644
          let last = self.last();
          let mut next = Segment::default();
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index 085572358..a58f19104 100644
+index 085572358..b7ce764db 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
 @@ -6,7 +6,7 @@
@@ -379,7 +363,7 @@ index 085572358..a58f19104 100644
      /// `copies` more copies of attachments' images into their shadows, of `bytes`
      /// ([`Metrics::attachment_read_copies`], [`Metrics::attachment_read_copy_bytes`]), which
      /// count in [`Metrics::bytes_copied`] too.
-@@ -3419,3 +3655,52 @@ pub struct Gauges {
+@@ -3419,3 +3655,62 @@ pub struct Gauges {
      /// the device is dropped.
      pub preprocess_idle_bytes: u64,
  }
@@ -430,6 +414,16 @@ index 085572358..a58f19104 100644
 +        resolved.has_resolve = true;
 +        let bad_res = mk_summary(true, [1024, 1024], resolved);
 +        assert_eq!(can_fuse_adjacent(&prev, &bad_res), Err(4));
++        // Disjoint sub-allocations within the same 16 MiB pool BlockId must not alias;
++        // overlapping ranges within the same BlockId must alias.
++        let blk = crate::memory::BlockId(42);
++        let target = crate::over::Span { block: blk, start: 0, end: 4096 };
++        let disjoint_vbuf = crate::over::Span { block: blk, start: 4096, end: 4352 };
++        let overlap_buf = crate::over::Span { block: blk, start: 2048, end: 6144 };
++        let other_blk = crate::over::Span { block: crate::memory::BlockId(43), start: 0, end: 4096 };
++        assert!(!disjoint_vbuf.meets(target));
++        assert!(overlap_buf.meets(target));
++        assert!(!other_blk.meets(target));
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
@@ -452,6 +446,19 @@ index c9ede4559..ee01d2ed5 100644
 +            core.counters.note_address_dispatch();
 +        }
          Ok(())
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 07edd96e8..3acf869ab 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -71,7 +71,7 @@ pub(crate) struct Span {
+ 
+ impl Span {
+     /// Whether the two hold a byte in common.
+-    fn meets(self, other: Span) -> bool {
++    pub(crate) fn meets(self, other: Span) -> bool {
+         self.block == other.block && meets((self.start, self.end), (other.start, other.end))
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
@@ -546,7 +553,7 @@ index 427248a2e..b29ed6dda 100644
          resolve,
      })
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 190981f64..9bb0b101c 100644
+index 190981f64..d9b98c3cd 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -735,6 +735,17 @@ pub struct RenderCommandEncoder {
@@ -643,7 +650,7 @@ index 190981f64..9bb0b101c 100644
      }
  
      /// `memoryBarrierWithScope:afterStages:beforeStages:` and
-@@ -2465,6 +2504,35 @@ impl RenderCommandEncoder {
+@@ -2465,6 +2504,36 @@ impl RenderCommandEncoder {
          }
          let obs_declared = !draws.fetched.is_empty();
          let obs_indirect = draws.reads_unbound || draws.writes_unbound;
@@ -657,18 +664,19 @@ index 190981f64..9bb0b101c 100644
 +                && (draws.textures.iter().any(|&(table, slot, _)| {
 +                    self.tables[table].texture(slot).is_some_and(|tex| {
 +                        let hz = tex.hazard_id();
-+                        let blk = tex.obs_block_id();
++                        let sp = tex.obs_span();
 +                        self.pass.targets().any(|t| {
 +                            t.texture.hazard_id() == hz
-+                                || (blk.is_some() && blk == t.texture.obs_block_id())
++                                || sp.zip(t.texture.obs_span()).is_some_and(|(a, b)| a.meets(b))
 +                        })
 +                    })
 +                }) || draws.buffers.iter().any(|&(table, slot, _)| {
 +                    self.tables[table].buffer(slot).is_some_and(|buf| {
 +                        let hz = buf.id();
-+                        let blk = Some(buf.block_id());
++                        let sp = buf.span();
 +                        self.pass.targets().any(|t| {
-+                            t.texture.hazard_id() == hz || blk == t.texture.obs_block_id()
++                            t.texture.hazard_id() == hz
++                                || t.texture.obs_span().is_some_and(|ts| sp.meets(ts))
 +                        })
 +                    })
 +                }));
@@ -679,7 +687,7 @@ index 190981f64..9bb0b101c 100644
          let reads = match self.facts.attachments {
              true => Some(self.attachment_reads(draws)?),
              false => None,
-@@ -2846,6 +2914,25 @@ impl RenderCommandEncoder {
+@@ -2846,6 +2915,25 @@ impl RenderCommandEncoder {
              let plain = !feedback && !unknown;
              self.core.counters.feedback_draw([plain, obs_declared, obs_reads_loop, obs_reads_shadow, unknown]);
              self.obs_encoder_kinds |= if unknown { 4 } else if feedback { 2 } else { 1 };
@@ -705,7 +713,7 @@ index 190981f64..9bb0b101c 100644
          }
          Ok(())
      }
-@@ -3556,9 +3643,34 @@ impl RenderCommandEncoder {
+@@ -3556,9 +3644,34 @@ impl RenderCommandEncoder {
          let building = (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
          let core = &*self.core;
@@ -740,7 +748,7 @@ index 190981f64..9bb0b101c 100644
          let recorded = record(building, core);
          // SAFETY: the command buffer records outside any rendering and keeps each attachment's
          // texture until it retires; each attachment stays in the layout the pass renders it in,
-@@ -3580,8 +3692,54 @@ impl RenderCommandEncoder {
+@@ -3580,8 +3693,54 @@ impl RenderCommandEncoder {
              return;
          };
          let core = &*self.core;
@@ -795,7 +803,7 @@ index 190981f64..9bb0b101c 100644
          }
          let later = [memory_barrier(Reach::Commands)];
          let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-@@ -3603,12 +3761,35 @@ impl RenderCommandEncoder {
+@@ -3603,12 +3762,35 @@ impl RenderCommandEncoder {
              );
          }
          let device = &core.device;
@@ -852,10 +860,10 @@ index f581ccdff..2cdaeb6ab 100644
              core.counters.submit_call(nanos);
              if call.met_free() {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f0f2cf02a..55128a1c6 100644
+index f0f2cf02a..91f65631b 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -5829,6 +5829,23 @@ pub(crate) trait TextureObject {
+@@ -5829,6 +5829,33 @@ pub(crate) trait TextureObject {
              .subresource_range(whole(image.aspects))
      }
  
@@ -869,11 +877,21 @@ index f0f2cf02a..55128a1c6 100644
 +        self.object().named.as_ref().is_some_and(|n| matches!(n.form, Form::Copied(_)))
 +    }
 +
-+    /// Backing memory block id (heap or over-buffer) for alias detection.
-+    fn obs_block_id(&self) -> Option<BlockId> {
-+        self.object()
-+            .heap_block()
-+            .or_else(|| self.object().named.as_ref().map(|n| n.buffer.block_id()))
++    /// Exact backing byte range (`Span`) for alias detection (over-buffer or heap texture).
++    fn obs_span(&self) -> Option<crate::over::Span> {
++        let obj = self.object();
++        if let Some(named) = &obj.named {
++            return Some(named.buffer.span());
++        }
++        let img = obj.image_of()?;
++        match &img._under {
++            Some(Under::Heap { block, at }) => Some(crate::over::Span {
++                block: block.memory.id,
++                start: *at,
++                end: at.saturating_add(img.bytes),
++            }),
++            _ => None,
++        }
 +    }
 +
      /// Its id as bytes, which a pass's attachments and the copies over buffers name it by: a
