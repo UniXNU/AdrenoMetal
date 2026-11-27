@@ -26,6 +26,8 @@ uint64_t native_bridge_metal_first_problem(char *out, size_t size);
 void native_bridge_metal_note(const char *what);
 // Called once, on the thread that hit it, with the first problem's text (null: not called).
 extern void (*native_bridge_metal_problem_hook)(const char *);
+void native_bridge_metal_phase1_sample(uint64_t sequence);
+void native_bridge_metal_phase1_flush(void);
 size_t native_bridge_metal_telemetry(char *out, size_t size);
 // Structured cumulative artifact/driver-cache counters for offline qualification.
 struct NmbShaderCacheStats;

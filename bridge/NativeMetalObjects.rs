@@ -3693,6 +3693,143 @@ pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_runtime_metrics_v3(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    nmb_device_phase1_report(device, out, capacity_u64.min(48), out_written)
+}
+
+// The first 48 words are v3. Words 48..96 retain every cause and direction from
+// the same observation, and word 96 counts encoders with unresolved accesses.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        // SAFETY: the caller supplies one writable count.
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty phase1 output".into());
+        }
+        let counters = get(device)?.0.counters();
+        let Some(obs) = counters.phase1_snapshot() else { return Ok(false); };
+        let m = counters.metrics();
+        let [rendering_interrupts, address_dispatches] = counters.phase1_runtime_extras();
+        let cause = |i: usize, column: usize| obs[4 * i + column];
+        let total = |column| (0..12).fold(0u64, |sum, i| sum.wrapping_add(cause(i, column)));
+        let imp_total = |i| cause(i, 1).wrapping_add(cause(i, 3));
+        let imp_other = (1..=5).fold(0u64, |sum, i| sum.wrapping_add(imp_total(i)));
+        let values: [u64; 48] = [
+            3,
+            0, // bound_dispatches (absent on UniXNU/metal2vulkan@87a869f7)
+            address_dispatches,
+            rendering_interrupts,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            m.barriers,
+            m.attachment_loop_reads,
+            m.unslotted_attachment_reads,
+            m.attachment_read_copies,
+            m.attachment_read_copy_bytes,
+            obs[48],
+            obs[49],
+            obs[50],
+            obs[51],
+            obs[52],
+            obs[53],
+            obs[54],
+            obs[55],
+            obs[57],
+            obs[58],
+            obs[59],
+            obs[60],
+            obs[61],
+            obs[62],
+            total(2),
+            total(3),
+            total(0),
+            total(1),
+            imp_total(0),
+            imp_total(6),
+            imp_total(7),
+            imp_total(8),
+            imp_total(9),
+            imp_total(10),
+            imp_total(11),
+            imp_other,
+            cause(0, 3),
+            cause(6, 3),
+            cause(7, 3),
+            cause(8, 3),
+            cause(9, 3),
+            cause(10, 3),
+            cause(11, 3),
+        ];
+        let mut report = [0_u64; 97];
+        report[..48].copy_from_slice(&values);
+        report[48..96].copy_from_slice(&obs[..48]);
+        report[96] = obs[56];
+        let n = (capacity_u64 as usize).min(report.len());
+        // SAFETY: out has capacity_u64 writable words and cannot alias this stack array.
+        unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf1 output".into());
+        }
+        let Some(pf) = get(device)?.0.counters().phase1_pf_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
+    device: *const NmbDevice,
+    set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    set_submit_seq: Option<unsafe extern "C" fn(u64)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbols resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_phase1_turnip_hooks(set_pass_tag, set_submit_seq); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_set_obs5_context(
+    buffer: *const NmbCommandBuffer, scene_id: u32, frame_id: u32,
+) {
+    let _ = guard((), || {
+        get(buffer)?.0.set_obs5_context(scene_id, frame_id);
+        Ok(())
+    });
+}
+
 #[derive(Default)]
 struct PipelineOptions { flags: u64, binary_archives: Vec<BinaryArchive> }
 impl PipelineOptions {

@@ -1,0 +1,261 @@
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 9109e37d6..085572358 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -646,6 +646,7 @@ pub struct OverCopyKind {
+ /// encoder ends, all at once.
+ #[derive(Clone)]
+ pub struct Counters {
++    pub(crate) phase1: bool,
+     atomics: Arc<Atomics>,
+ }
+ 
+@@ -757,6 +758,11 @@ struct Atomics {
+     over_copy_bytes_imported: AtomicU64,
+     /// Each [`OverCause`]'s over-copies, at its index: their count and bytes.
+     over_by_cause: [[AtomicU64; 2]; OVER_CAUSES],
++    // Indexed by OverCause, then readback/upload, then operations/bytes.
++    over_imported_by_cause_dir: [[[AtomicU64; 2]; 2]; OVER_CAUSES],
++    draw_feedback_kinds: [AtomicU64; 5],
++    encoder_feedback: [AtomicU64; 4],
++    consumer_alloc_by_bucket: [[AtomicU64; 2]; 3],
+     /// The first [`OVER_COPY_KINDS`] kinds copied, in that order ([`Counters::over_copy_kinds`]).
+     over_kinds: Mutex<Vec<OverCopyKind>>,
+     over_copies_unkept_kind: AtomicU64,
+@@ -896,6 +902,7 @@ impl Counters {
+     /// Counters at zero, for a new device.
+     pub(crate) fn new() -> Counters {
+         Counters {
++            phase1: std::env::var_os("SHENG_PHASE1_OBS").as_deref() == Some(std::ffi::OsStr::new("1")),
+             atomics: Arc::default(),
+         }
+     }
+@@ -1388,7 +1395,13 @@ impl Counters {
+     /// [`Metrics::over_copy_bytes_imported`]; in the pair of the texture's cause; and its `kind`
+     /// kept where it is new and fewer than [`OVER_COPY_KINDS`] are kept, else, new,
+     /// [`Metrics::over_copies_unkept_kind`].
++    #[cfg(test)]
+     pub(crate) fn over_copied(&self, bytes: u64, imported: bool, kind: OverCopyKind) {
++        self.over_copied_directed(bytes, imported, true, kind);
++    }
++
++    /// Count the copy and its direction after recording it.
++    pub(crate) fn over_copied_directed(&self, bytes: u64, imported: bool, into: bool, kind: OverCopyKind) {
+         let a = &self.atomics;
+         a.over_copies.fetch_add(1, Relaxed);
+         a.over_copy_bytes.fetch_add(bytes, Relaxed);
+@@ -1396,6 +1409,11 @@ impl Counters {
+         if imported {
+             a.over_copies_imported.fetch_add(1, Relaxed);
+             a.over_copy_bytes_imported.fetch_add(bytes, Relaxed);
++            if self.phase1 {
++                let [copies, traffic] = &a.over_imported_by_cause_dir[kind.cause as usize][usize::from(into)];
++                copies.fetch_add(1, Relaxed);
++                traffic.fetch_add(bytes, Relaxed);
++            }
+         }
+         let [copies, copy_bytes] = &a.over_by_cause[kind.cause as usize];
+         copies.fetch_add(1, Relaxed);
+@@ -1421,6 +1439,53 @@ impl Counters {
+         kinds.get(from..).unwrap_or_default().to_vec()
+     }
+ 
++    pub(crate) fn feedback_draw(&self, facts: [bool; 5]) {
++        for (counter, present) in self.atomics.draw_feedback_kinds.iter().zip(facts) {
++            if present {
++                counter.fetch_add(1, Relaxed);
++            }
++        }
++    }
++
++    pub(crate) fn feedback_encoder(&self, kinds: u8) {
++        let index = match kinds {
++            0 => return,
++            1 => 0,
++            3 => 1,
++            2 => 2,
++            _ => 3,
++        };
++        self.atomics.encoder_feedback[index].fetch_add(1, Relaxed);
++    }
++
++    pub(crate) fn consumer_alloc_bucket(&self, bucket: usize, nanos: u64) {
++        if self.phase1 {
++            let [count, time] = &self.atomics.consumer_alloc_by_bucket[bucket];
++            count.fetch_add(1, Relaxed);
++            time.fetch_add(nanos, Relaxed);
++        }
++    }
++
++    /// Optional Darwin observation snapshot: twelve copy causes in enum order (each
++    /// readback count/bytes then upload count/bytes), five draw facts, four encoder
++    /// classes and three consumer allocation count/time pairs. Counters are cumulative.
++    pub fn phase1_snapshot(&self) -> Option<[u64; 63]> {
++        if !self.phase1 {
++            return None;
++        }
++        let a = &self.atomics;
++        let mut words = [0; 63];
++        for (word, counter) in words.iter_mut().zip(
++            a.over_imported_by_cause_dir.iter().flatten().flatten()
++                .chain(&a.draw_feedback_kinds)
++                .chain(&a.encoder_feedback)
++                .chain(a.consumer_alloc_by_bucket.iter().flatten()),
++        ) {
++            *word = counter.load(Relaxed);
++        }
++        Some(words)
++    }
++
+     /// `copies` more copies of attachments' images into their shadows, of `bytes`
+     /// ([`Metrics::attachment_read_copies`], [`Metrics::attachment_read_copy_bytes`]), which
+     /// count in [`Metrics::bytes_copied`] too.
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0d1bdc84e..54d7800ec 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1972,6 +1972,18 @@ pub(crate) unsafe fn allocate(
+     max: u32,
+     info: &vk::MemoryAllocateInfo<'_>,
+     site: Option<Site>,
++) -> Result<vk::DeviceMemory, Error> {
++    // SAFETY: forwarded from caller.
++    unsafe { allocate_bucketed(device, counters, max, info, site, 2) }
++}
++
++unsafe fn allocate_bucketed(
++    device: &ash::Device,
++    counters: &Counters,
++    max: u32,
++    info: &vk::MemoryAllocateInfo<'_>,
++    site: Option<Site>,
++    unnamed_bucket: usize,
+ ) -> Result<vk::DeviceMemory, Error> {
+     if !counters.rise_below(Gauge::Blocks, u64::from(max)) {
+         return Err(Error::Limit(Limit::MemoryAllocations { max }));
+@@ -1984,8 +1996,13 @@ pub(crate) unsafe fn allocate(
+     });
+     let maker = on_maker();
+     counters.allocation_time(nanos, maker);
+-    if let (false, Some(site)) = (maker, site) {
+-        counters.site_allocation(site, info.allocation_size, nanos);
++    if !maker {
++        if let Some(site) = site {
++            counters.site_allocation(site, info.allocation_size, nanos);
++            counters.consumer_alloc_bucket(0, nanos);
++        } else {
++            counters.consumer_alloc_bucket(unnamed_bucket, nanos);
++        }
+     }
+     allocated.map_err(|result| {
+         counters.fall(Gauge::Blocks);
+@@ -2191,7 +2208,9 @@ pub(crate) unsafe fn import(
+         })
+     })?;
+     // SAFETY: the caller's.
+-    let memory = match unsafe { allocate(device, &core.counters, core.max_allocations, info, None) }
++    let memory = match unsafe {
++        allocate_bucketed(device, &core.counters, core.max_allocations, info, None, 1)
++    }
+     {
+         Ok(memory) => memory,
+         Err(error) => {
+@@ -2295,12 +2314,13 @@ pub(crate) unsafe fn import_chunk(
+ ) -> Result<vk::DeviceMemory, Error> {
+     // SAFETY: the caller's.
+     let memory = unsafe {
+-        allocate(
++        allocate_bucketed(
+             &core.device,
+             &core.counters,
+             core.max_allocations,
+             info,
+             None,
++            1,
+         )
+     }?;
+     core.counters.imported(info.allocation_size);
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index fdd26d61b..07edd96e8 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -512,7 +512,7 @@ pub(crate) unsafe fn record_side(
+                     copy_out::regions(&copy.unit, copy.region).as_slice(),
+                 ),
+             }
+-            counters.over_copied(copy.bytes, copy.imported, copy.kind);
++            counters.over_copied_directed(copy.bytes, copy.imported, into, copy.kind);
+         }
+         device.cmd_pipeline_barrier2(
+             command,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f4c584b60..190981f64 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -734,6 +734,7 @@ pub struct RenderCommandEncoder {
+     /// The push bytes are those of the bound pipeline state and resources, and of the images the
+     /// pass moved and the shadows the last draw read: the next draw pushes them as they are.
+     push_filled: bool,
++    obs_encoder_kinds: u8,
+ }
+ 
+ impl CommandBuffer {
+@@ -810,6 +811,7 @@ impl CommandBuffer {
+                     push: Vec::new(),
+                     blocks: [Vec::new(), Vec::new()],
+                     push_filled: false,
++                    obs_encoder_kinds: 0,
+                     pass,
+                 })
+             }
+@@ -2461,10 +2463,14 @@ impl RenderCommandEncoder {
+                 shadowed.held.clear();
+             }
+         }
++        let obs_declared = !draws.fetched.is_empty();
++        let obs_indirect = draws.reads_unbound || draws.writes_unbound;
+         let reads = match self.facts.attachments {
+             true => Some(self.attachment_reads(draws)?),
+             false => None,
+         };
++        let obs_reads_loop = reads.as_ref().is_some_and(|r| r.reads || !r.moves.is_empty());
++        let obs_reads_shadow = reads.as_ref().is_some_and(|r| !r.shadow_reads.is_empty());
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -2834,6 +2840,13 @@ impl RenderCommandEncoder {
+         if self.facts.levels {
+             building.count(Metric::LevelFieldCommands);
+         }
++        if self.core.counters.phase1 {
++            let unknown = commands || obs_indirect || unslotted;
++            let feedback = obs_reads_loop || obs_reads_shadow;
++            let plain = !feedback && !unknown;
++            self.core.counters.feedback_draw([plain, obs_declared, obs_reads_loop, obs_reads_shadow, unknown]);
++            self.obs_encoder_kinds |= if unknown { 4 } else if feedback { 2 } else { 1 };
++        }
+         Ok(())
+     }
+ 
+@@ -3567,6 +3580,9 @@ impl RenderCommandEncoder {
+             return;
+         };
+         let core = &*self.core;
++        if core.counters.phase1 {
++            core.counters.feedback_encoder(self.obs_encoder_kinds);
++        }
+         let later = [memory_barrier(Reach::Commands)];
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         let moved = &self.moved;
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 39d866106..fc99334f4 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5971,6 +5971,7 @@ method	metal2vulkan-runtime::ComputePipelineState::thread_execution_width	pub fn
+ method	metal2vulkan-runtime::Counters::gauges	pub fn gauges(&self) -> Gauges
+ method	metal2vulkan-runtime::Counters::metrics	pub fn metrics(&self) -> Metrics
+ method	metal2vulkan-runtime::Counters::over_copy_kinds	pub fn over_copy_kinds(&self, from: usize) -> Vec<OverCopyKind>
++method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&self) -> Option<[u64; 63]>
+ method	metal2vulkan-runtime::Counters::variant_makes	pub fn variant_makes(&self, from: u64) -> Vec<VariantMake>
+ method	metal2vulkan-runtime::DepthStencilState::descriptor	pub fn descriptor(&self) -> &DepthStencilDescriptor
+ method	metal2vulkan-runtime::DepthStencilState::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>

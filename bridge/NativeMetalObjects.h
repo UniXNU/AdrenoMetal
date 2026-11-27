@@ -487,6 +487,29 @@ void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
    shared take, private take; first-use waits/ns; held releases/bytes.
    Version-1 statistics queries return false under runtime v2; their layouts are not equivalent. */
 bool nmb_device_runtime_metrics(const NmbDevice *, uint64_t *out);
+/* Version-3 Phase-1 observation metrics (48 u64 words; does not require SHENG_DIAG=1).
+   Writes min(capacity_u64, 48) words into out and stores actual written count in *out_written when non-null.
+   Layout: [0]=3; [1..3] bound_dispatches, address_dispatches, rendering_interrupts;
+   [4..10] barriers (pass_start, pass_home, blit, dispatch_hazard, upload, segment_end, other);
+   [11..14] attachment_loop_reads, unslotted_attachment_reads, attachment_read_copies, attachment_read_copy_bytes;
+   [15..19] draw facts (known plain, shader fetch declared, observed loop, observed shadow, unresolved); facts may overlap;
+   [20..22] completed nonempty encoders (plain, mixed, all-feedback (loop or shadow)); unresolved encoders counted separately;
+   [23..28] consumer_alloc [count, ns] for (owned, import, other);
+   [29..32] imported over-copy totals (up_copies, up_bytes, rb_copies, rb_bytes);
+   [33..40] imported over-copy total bytes by cause (HostMemory, Linear, LinearFeatures, Pitch, RenderReach, Alignment, ImageMemory, other);
+   [41..47] imported over-copy upload bytes for those first 7 causes (readback = total - upload). */
+bool nmb_device_runtime_metrics_v3(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+
+/* Same prefix as v3, followed by 12 OverCause records in enum order, each
+   readback count/bytes then upload count/bytes, then the unresolved encoder count.
+   Capacity and out_written are in u64 words. Failure writes a zero count. */
+bool nmb_device_phase1_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+/* OBS-5 PF1 adjacent render-encoder pass-fusion counters (12 u64 words, [0]=1). */
+bool nmb_device_phase1_pf_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+/* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
+bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
+/* Set optional OBS-5 (scene_id, frame_id) correlation context on an open command buffer. */
+void nmb_command_buffer_set_obs5_context(const NmbCommandBuffer *, uint32_t scene_id, uint32_t frame_id);
 
 // Retain consumer placement and index leases until command retirement.
 bool nmb_command_buffer_keep(const NmbCommandBuffer *, const void *, uint32_t kind);

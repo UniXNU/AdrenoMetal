@@ -364,6 +364,10 @@ static id deviceForPort(unsigned port) {
         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);
         // diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
+        const bool phase1 = bootArgSet("phase1-obs=1");
+        if (phase1) setenv("SHENG_PHASE1_OBS", "1", 1); else unsetenv("SHENG_PHASE1_OBS");
+        if (phase1 && bootArgSet("phase1-stamps=1")) setenv("SHENG_PHASE1_STAMPS", "1", 1);
+        else unsetenv("SHENG_PHASE1_STAMPS");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {
@@ -454,7 +458,26 @@ static id deviceForPort(unsigned port) {
             if (!bootArgSet("gpu-prime-system=0"))
                 native_bridge_metal_system_cache(systemcache::kReaderPath, systemcache::kOwners, 2, false);
             device = clientDevice(port);
-            if (device) iogpu::install(device, port);
+            if (device) {
+                iogpu::install(device, port);
+                if (phase1 && getenv("SHENG_PHASE1_OUT")) {
+                    atexit([] { native_bridge_metal_phase1_flush(); });
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    pthread_attr_setstacksize(&attr, 1u << 20);
+                    pthread_t obs;
+                    if (!pthread_create(&obs, &attr, [](void *) -> void * {
+                        pthread_setname_np("metal-phase1-obs5");
+                        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                        for (uint64_t seq = 1;; ++seq) {
+                            native_bridge_metal_phase1_sample(seq);
+                            sleep(6);
+                        }
+                    }, nullptr)) {}
+                    pthread_attr_destroy(&attr);
+                }
+            }
             return device;
         }
 #else
@@ -632,6 +655,19 @@ static id deviceForPort(unsigned port) {
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attributes, 1u << 20);
         // The telemetry table with diag=1 (streamTelemetry); without it the thread does not exist.
+        if (phase1) {
+            atexit([] { native_bridge_metal_phase1_flush(); });
+            pthread_t observer;
+            if (pthread_create(&observer, &attributes, [](void *) -> void * {
+                pthread_setname_np("metal-phase1");
+                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                for (uint64_t seq = 1;; ++seq) {
+                    native_bridge_metal_phase1_sample(seq);
+                    sleep(6);
+                }
+            }, nullptr))
+                os_log_error(OS_LOG_DEFAULT, "NativeAdrenoMetal phase1 observer failed to start");
+        }
         if (getenv("SHENG_DIAG")) {
             pthread_t telemetry;
             pthread_create(&telemetry, &attributes, streamTelemetry, gpu);

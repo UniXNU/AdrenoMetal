@@ -39,6 +39,7 @@
 #include <mach/mach.h>
 #include <thread>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
@@ -589,6 +590,9 @@ static void endRenderServerAfterGpuLoss() {
 static uint32_t gFormats[8];static unsigned gFormatCount;static std::atomic<uint64_t> gTextureRefusals;
 // Textures over IOSurfaces: made, refused, and how many of the requests named a planar surface.
 static std::atomic<uint64_t> gSurfaceTextures,gSurfaceRefusals,gSurfacePlanar,gSurfaceB3a8;
+// Set before the singleton Metal device is published.
+static bool gPhase1;
+static std::atomic<uint64_t> gSurfaceViewReadOnly,gSurfaceViewWritable,gSurfaceViewUnknown,gFullScreenBgraStride;
 static std::atomic<uint64_t> gSurfaceRotations[5];
 static uint64_t textureRotation(id descriptor) {
  SEL sel=sel_registerName("rotation");
@@ -3421,6 +3425,15 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
 
 // Retain the surface's colour-space description and serialized-property hash with each sample.
 @implementation NBCommandBuffer
+- (void)setLabel:(NSString *)label {
+ [super setLabel:label];
+ if(gPhase1 && self.handle && label.length>=6) {
+  const char *s=label.UTF8String;
+  unsigned sid=0, fid=0;
+  if(s && sscanf(s,"OBS5:%u:%u",&sid,&fid)==2)
+   nmb_command_buffer_set_obs5_context(self.handle,(uint32_t)sid,(uint32_t)fid);
+ }
+}
 - (void)noteSurfaceWrite:(NBTexture *)texture {
  if(texture.surface)self.nativePresentation=YES;
 }
@@ -4862,6 +4875,16 @@ static void fillBaseLimits(id device);
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+ if(gPhase1) {
+  const MTLTextureUsage u=d.usage;
+  if(u & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))
+   gSurfaceViewWritable.fetch_add(1,std::memory_order_relaxed);
+  else if((u & MTLTextureUsageShaderRead) && !(u & ~(MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)))
+   gSurfaceViewReadOnly.fetch_add(1,std::memory_order_relaxed);
+  else gSurfaceViewUnknown.fetch_add(1,std::memory_order_relaxed);
+  if(d.width==3048 && d.height==2032 && (d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB))
+   gFullScreenBgraStride.store(row,std::memory_order_relaxed);
+ }
  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;[texture countUse];return (id<MTLTexture>)texture;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
@@ -5420,6 +5443,8 @@ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32
 }
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
  if(gDeviceObject)return gDeviceObject;
+ const char *phase1=getenv("SHENG_PHASE1_OBS");
+ gPhase1=phase1 && !strcmp(phase1,"1");
  gMissing=missing;gInFlight=[NSMutableSet set];
  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
  const bool renderStderr=diagOn() && nativeIsRenderServer();
@@ -5439,6 +5464,14 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   nmb_gpu_diagnostic_hook(frameRuntime);
  }
  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+ if(gPhase1 && loader) {
+  if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
+   auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
+   auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
+   if(setTag || setSubmit) nmb_device_set_phase1_turnip_hooks(gDevice,setTag,setSubmit);
+   dlclose(h);
+  }
+ }
  watchImportPressure();
  logFlowCounts();
  logClientWork();
@@ -5659,6 +5692,136 @@ static unsigned threadCpuTop(ThreadCpu *top,unsigned max,uint64_t *totalUs,uint6
  const unsigned n=(unsigned)std::min<size_t>(used.size(),max);
  for(unsigned i=0;i<n;i++)top[i]=used[i];
  return n;
+}
+// Serialized bounded OBS-5 / Phase-1 ring + correlation-ring writer.
+static std::mutex gPhase1SampleMutex;
+static uint64_t gPhase1LastSeq = 0;
+
+static void writeAtomicFile(const std::string &path,const void *data,size_t bytes,mode_t mode) {
+ if(path.empty() || !data || !bytes)return;
+ const std::string tmp=path+".tmp";
+ int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,mode);
+ if(fd<0)return;
+ size_t done=0;
+ const uint8_t *src=static_cast<const uint8_t *>(data);
+ while(done<bytes) {
+  const ssize_t n=write(fd,src+done,bytes-done);
+  if(n<0 && errno==EINTR)continue;
+  if(n<=0)break;
+  done+=(size_t)n;
+ }
+ close(fd);
+ if(done==bytes) rename(tmp.c_str(),path.c_str());
+ else unlink(tmp.c_str());
+}
+
+extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
+ constexpr size_t slotBytes=4096, slots=128;
+ using ull=unsigned long long;
+ constexpr size_t pageLength=sizeof("RT3 ff ffffffffffffffff ffffffffffffffff ffffffffffffffff")-1;
+ static_assert(pageLength<90 && (16+16+13+12+4+2)*(pageLength+1)+128<slotBytes);
+ if(!gPhase1 || !gDevice)return;
+ std::lock_guard<std::mutex> lock(gPhase1SampleMutex);
+ if(sequence<=gPhase1LastSeq) sequence=gPhase1LastSeq+1;
+ gPhase1LastSeq=sequence;
+
+ static int fd=-1;
+ static std::string corrPath;
+ static mode_t fileMode=0600;
+ if(fd<0) {
+  const char *outEnv=getenv("SHENG_PHASE1_OUT");
+  const bool isObs5=(outEnv && *outEnv);
+  fileMode=isObs5?0644:0600;
+  std::vector<std::string> roots;
+  if(isObs5) {
+   mkdir(outEnv,0755);
+   roots.emplace_back(outEnv);
+  } else {
+   const char *dir="/private/var/tmp/NativeAdrenoMetal.trace";
+   mkdir(dir,0755);
+   roots.emplace_back(dir);
+   if(!systemcache::writerDirectory().empty())roots.emplace_back(systemcache::writerDirectory());
+  }
+  const std::string ringName=isObs5?"/phase1.obs5.ring":"/phase1.ring";
+  const std::string corrName=isObs5?"/phase1.obs5.corr.bin":"/phase1.ws.corr.bin";
+  for(const std::string &root : roots) {
+   if(root.empty())continue;
+   const auto path=root+ringName;
+   int candidate=open(path.c_str(),O_WRONLY|O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,fileMode);
+   if(candidate<0)continue;
+   struct stat st={};
+   if(!fstat(candidate,&st) && S_ISREG(st.st_mode) && st.st_nlink==1 && st.st_uid==geteuid() && !ftruncate(candidate,0)) {
+    fd=candidate;
+    corrPath=root+corrName;
+    os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 file %{public}s",path.c_str());
+    break;
+   }
+   close(candidate);
+  }
+ }
+ using Snapshot=uint32_t (*)(uint64_t *,uint32_t);
+ using CorrSnapshot=uint32_t (*)(void *,uint32_t,uint64_t *,uint64_t *);
+ static Snapshot snapshotTu1=nullptr, snapshotTu2=nullptr;
+ static CorrSnapshot snapshotCorr=nullptr;
+ if(!snapshotTu1 && !gLoaderPath.empty()) {
+  if(void *h=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)) {
+   snapshotTu1=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_snapshot");
+   snapshotTu2=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_v2_snapshot");
+   snapshotCorr=(CorrSnapshot)dlsym(h,"tu_darwin_phase1_corr_snapshot");
+   dlclose(h);
+  }
+ }
+ uint64_t rt[97]={},tu[37]={},tu2[36]={},pf1[12]={};uint32_t written=0,pfWritten=0;
+ const bool haveRt=nmb_device_phase1_report(gDevice,rt,97,&written) && written==97 && rt[0]==3;
+ const bool haveTu=snapshotTu1 && snapshotTu1(tu,37)==37 && tu[0]==1;
+ const bool haveTu2=snapshotTu2 && snapshotTu2(tu2,36)==36 && tu2[0]==2;
+ const bool havePf1=nmb_device_phase1_pf_report(gDevice,pf1,12,&pfWritten) && pfWritten==12 && pf1[0]==1;
+ uint64_t views[]={rt[96],gSurfaceViewReadOnly.load(std::memory_order_relaxed),
+  gSurfaceViewWritable.load(std::memory_order_relaxed),gSurfaceViewUnknown.load(std::memory_order_relaxed),
+  gFullScreenBgraStride.load(std::memory_order_relaxed)};
+ char slot[slotBytes]={};
+ const unsigned mask=unsigned(haveRt)|(unsigned(haveTu)<<1)|(unsigned(haveTu2)<<2)|(unsigned(havePf1)<<3);
+ size_t at=(size_t)snprintf(slot,sizeof slot,"P1B %016llx %016llx %x\n",(ull)sequence,(ull)nowUs(),mask);
+ auto pages=[&](const char *name,const uint64_t *data,unsigned count) {
+  for(unsigned i=0;i<count;i+=3) {
+   at+=(size_t)snprintf(slot+at,sizeof slot-at,"%s %02x %016llx %016llx %016llx\n",name,i,
+      (ull)data[i],(ull)(i+1<count?data[i+1]:0),(ull)(i+2<count?data[i+2]:0));
+  }
+ };
+ if(haveRt) {pages("RT3",rt,48);pages("IC3",rt+48,48);}
+ if(haveTu)pages("TU1",tu,37);
+ if(haveTu2)pages("TU2",tu2,36);
+ if(havePf1)pages("PF1",pf1,12);
+ pages("VW1",views,5);
+ uint32_t hash=2166136261u;
+ for(size_t i=0;i<at;++i)hash=(hash^(unsigned char)slot[i])*16777619u;
+ snprintf(slot+at,sizeof slot-at,"P1E %016llx %08x\n",(ull)sequence,hash);
+ const off_t offset=(off_t)((sequence-1)%slots*slotBytes);
+ if(fd>=0) {
+  size_t done=0;
+  while(done<slotBytes) {
+   const ssize_t n=pwrite(fd,slot+done,slotBytes-done,offset+(off_t)done);
+   if(n<0 && errno==EINTR)continue;
+   if(n<=0)break;
+   done+=(size_t)n;
+  }
+  if(snapshotCorr && !corrPath.empty()) {
+   static std::vector<uint8_t> corrBuf(40 + 4096 * 88);
+   uint64_t totalW=0, dropped=0;
+   const uint32_t nbytes=snapshotCorr(corrBuf.data(),(uint32_t)corrBuf.size(),&totalW,&dropped);
+   if(nbytes>=40) writeAtomicFile(corrPath,corrBuf.data(),nbytes,fileMode);
+  }
+  if(done==slotBytes)return;
+ }
+ // Preserve complete rows if the render server has no writable diagnostics directory.
+ for(char *line=slot,*end; (end=strchr(line,'\n')); line=end+1) {
+  *end=0;
+  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 %{public}s",line);
+ }
+}
+
+extern "C" void native_bridge_metal_phase1_flush(void) {
+ native_bridge_metal_phase1_sample(0);
 }
 // The telemetry table the plugin streams to the kernel's log: newline-separated rows of at most 90 characters. The kernel keeps the
 // first 48 rows, so the rows come in the order of what a boot is read for: where the GPU memory is, what was compiled and what it
