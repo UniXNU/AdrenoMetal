@@ -425,6 +425,15 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_OVER_DIRECTIONAL");
         if (bootArgSet("m2v-over-seed-skip=0")) setenv("METAL2VULKAN_OVER_SEED_SKIP", "0", 1);
         else unsetenv("METAL2VULKAN_OVER_SEED_SKIP");
+        // M4.8 / M7 Wave 1 capability, MSAA, and transaction-present toggles (boot-arg A/B controllable).
+        if (bootArgSet("m2v-mac-family=0")) setenv("METAL2VULKAN_MAC_FAMILY", "0", 1);
+        else unsetenv("METAL2VULKAN_MAC_FAMILY");
+        if (bootArgSet("m2v-msaa=1")) setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+        else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+        if (bootArgSet("m2v-honest-samples=1")) setenv("METAL2VULKAN_HONEST_SAMPLES", "1", 1);
+        else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
+        if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
+        else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {

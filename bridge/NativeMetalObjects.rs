@@ -8,7 +8,7 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
@@ -3344,6 +3344,49 @@ pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode:
     guard(false, || {
         let mode = VisibilityResultMode::from_raw(mode).map_err(e("visibility result mode"))?;
         render(encoder)?.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        render(encoder)?
+            .set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?)
+            .map_err(e("depth clip mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_color_store_action(action, index as usize)
+            .map_err(e("color store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_depth_store_action(action)
+            .map_err(e("depth store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_stencil_store_action(action)
+            .map_err(e("stencil store action"))?;
         Ok(true)
     })
 }

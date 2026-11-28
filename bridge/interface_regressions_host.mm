@@ -107,6 +107,65 @@ int main(int argc,char **argv) {@autoreleasepool {
    if(original)CHECK(((const uint32_t *)original.contents)[i]==0xff0000ffu);
   }
  }
+ // M4.8 3D-2 (GAP-2): MTLStoreActionUnknown + deferred setColorStoreAction:atIndex: (single and MSAA).
+ {
+  const unsigned maxVariant=single?4u:2u;
+  for(unsigned variant=0;variant<maxVariant;variant++) {
+   auto source=texture(dev,4),dest=texture(dev);CHECK(source && dest);
+   // Pre-clear dest to 0x00000000 so variant 2 (DontCare) proves no resolve copy ran.
+   {
+    auto pre=[queue commandBuffer];auto p=[MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture=dest;p.colorAttachments[0].loadAction=MTLLoadActionClear;
+    p.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);p.colorAttachments[0].storeAction=MTLStoreActionStore;
+    auto pe=[pre renderCommandEncoderWithDescriptor:p];[pe endEncoding];CHECK(finish(pre));
+   }
+   auto cb=[queue commandBuffer];auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+   const NSUInteger slot=(variant==3)?1:0;
+   pass.colorAttachments[slot].texture=source;pass.colorAttachments[slot].loadAction=MTLLoadActionClear;
+   pass.colorAttachments[slot].clearColor=MTLClearColorMake(1,0,0,1);
+   pass.colorAttachments[slot].resolveTexture=dest;
+   pass.colorAttachments[slot].storeAction=MTLStoreActionUnknown;
+   auto e=[cb renderCommandEncoderWithDescriptor:pass];CHECK(e);
+   [e setDepthClipMode:MTLDepthClipModeClamp];
+   [e setDepthClipMode:MTLDepthClipModeClip];
+   const MTLStoreAction chosen=(variant==0 || variant==3)?MTLStoreActionMultisampleResolve:
+                               (variant==1)?MTLStoreActionStoreAndMultisampleResolve:MTLStoreActionDontCare;
+   [e setColorStoreAction:chosen atIndex:slot];
+   [e setColorStoreActionOptions:MTLStoreActionOptionNone atIndex:slot];
+   [e setDepthStoreActionOptions:MTLStoreActionOptionNone];
+   [e setStencilStoreActionOptions:MTLStoreActionOptionNone];
+   [e endEncoding];
+   auto output=readback(dev,cb,dest);
+   id<MTLBuffer> original=(single && variant==1)?readback(dev,cb,source):nil;
+   CHECK(finish(cb));
+   const uint32_t expected=(variant==2)?0x00000000u:0xff0000ffu;
+   for(unsigned i=0;i<64;i++){
+    CHECK(((const uint32_t *)output.contents)[i]==expected);
+    if(original)CHECK(((const uint32_t *)original.contents)[i]==0xff0000ffu);
+   }
+  }
+ }
+ // M4.8 3D-3 (GAP-3): macOS GPU families and legacy macOS feature sets.
+ {
+  const bool macOn=!getenv("METAL2VULKAN_MAC_FAMILY") || strcmp(getenv("METAL2VULKAN_MAC_FAMILY"),"0")!=0;
+  CHECK([dev supportsFamily:(MTLGPUFamily)2001]==macOn);
+  CHECK([dev supportsFamily:(MTLGPUFamily)2002]==macOn);
+  CHECK([dev supportsFamily:(MTLGPUFamily)3003]==macOn);
+  CHECK(![dev supportsFamily:(MTLGPUFamily)1004]);
+  CHECK(![dev supportsFamily:(MTLGPUFamily)5001]);
+  for(NSUInteger fs:{10000u,10001u,10003u,10004u,10005u})CHECK([dev supportsFeatureSet:(MTLFeatureSet)fs]==macOn);
+  CHECK([dev supportsFeatureSet:(MTLFeatureSet)10002]==(dev.readWriteTextureSupport>=MTLReadWriteTextureTier2));
+ }
+ // M4.8 GAP-4 Tier 4A: intra-process MTLSharedEventHandle export & import.
+ {
+  id<MTLSharedEvent> ev=[dev newSharedEvent];CHECK(ev);
+  ev.label=@"tier4a-host";ev.signaledValue=7;
+  MTLSharedEventHandle *h=[ev newSharedEventHandle];CHECK(h);
+  CHECK([h.label isEqualToString:@"tier4a-host"]);
+  id<MTLSharedEvent> imported=[dev newSharedEventWithHandle:h];CHECK(imported==ev);
+  CHECK(imported.signaledValue==7);
+  imported.signaledValue=9;CHECK(ev.signaledValue==9);
+ }
  // A real draw uses the same sample count as its attachment and resolve target.
  air=nmb_fixture_air(&length);id<MTLLibrary> drawLibrary=native_bridge_metal_library_with_air(air,length);CHECK(drawLibrary);
  const float positions[]={-1,-1,3,-1,-1,3},colors[]={0,1,0,1,0,1,0,1,0,1,0,1};

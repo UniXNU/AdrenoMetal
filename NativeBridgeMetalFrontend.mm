@@ -1531,6 +1531,20 @@ static bool singleSample() {
  }();
  return enabled;
 }
+static bool honestSamplesEnabled() {
+ static const bool enabled=[] {
+  const char *value=getenv("METAL2VULKAN_HONEST_SAMPLES");
+  return value && strcmp(value,"0")!=0;
+ }();
+ return enabled;
+}
+static bool waitSchedSurfaceEnabled() {
+ static const bool enabled=[] {
+  const char *value=getenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+  return !value || strcmp(value,"0")!=0;
+ }();
+ return enabled;
+}
 static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
 }
@@ -2210,10 +2224,41 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @implementation NBEvent
 - (void)dealloc {DetailSpan timing(14,(uintptr_t)_handle);nmb_event_release(_handle);}
 @end
-@interface NBSharedEvent : NBEvent
+@interface MTLSharedEventHandle (NBOriginalSharedHandle)
+- (instancetype)initWithSharedEvent:(id)event;
+- (mach_port_t)eventPort;
+- (uint64_t)labelTraceID;
+@end
+@class NBSharedEvent;
+@interface NBWeakSharedEvent : NSObject
+@property(nonatomic,weak) NBSharedEvent *target;
+@end
+@implementation NBWeakSharedEvent
+@end
+static std::mutex gSharedEventPortLock;
+static std::unordered_map<mach_port_t,NBWeakSharedEvent *> gSharedEventPorts;
+static std::atomic<uint64_t> gNextSharedEventTraceID{1};
+@interface NBSharedEvent : NBEvent {
+ mach_port_t _exportPort;
+ uint64_t _traceID;
+}
 @end
 static void notified(void *context,uint64_t value);
 @implementation NBSharedEvent
+- (void)dealloc {
+ mach_port_t port=MACH_PORT_NULL;
+ {
+  std::lock_guard<std::mutex> hold(gSharedEventPortLock);
+  if(_exportPort) {
+   port=_exportPort;_exportPort=MACH_PORT_NULL;
+   gSharedEventPorts.erase(port);
+  }
+ }
+ if(port!=MACH_PORT_NULL) {
+  mach_port_deallocate(mach_task_self(),port);
+  mach_port_mod_refs(mach_task_self(),port,MACH_PORT_RIGHT_RECEIVE,-1);
+ }
+}
 - (uint64_t)signaledValue {return nmb_shared_event_value(self.handle);}
 - (void)setSignaledValue:(uint64_t)value {nmb_shared_event_set_value(self.handle,value);}
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {BOOL result=nmb_shared_event_wait(self.handle,value,milliseconds);return result;}
@@ -2227,13 +2272,35 @@ static void notified(void *context,uint64_t value);
   NBLOG(@"native-metal: notifyListener refused: %@",lastError());
  }
 }
-// A handle for another process needs a kernel-backed event this bridge does not have yet: refused, never a handle that could not work.
+- (mach_port_t)eventPort {
+ std::lock_guard<std::mutex> hold(gSharedEventPortLock);
+ if(_exportPort)return _exportPort;
+ mach_port_t port=MACH_PORT_NULL;
+ if(mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&port)!=KERN_SUCCESS)return MACH_PORT_NULL;
+ if(mach_port_insert_right(mach_task_self(),port,port,MACH_MSG_TYPE_MAKE_SEND)!=KERN_SUCCESS) {
+  mach_port_mod_refs(mach_task_self(),port,MACH_PORT_RIGHT_RECEIVE,-1);
+  return MACH_PORT_NULL;
+ }
+ _exportPort=port;
+ _traceID=gNextSharedEventTraceID.fetch_add(1,std::memory_order_relaxed);
+ NBWeakSharedEvent *ref=[NBWeakSharedEvent new];ref.target=self;
+ gSharedEventPorts[port]=ref;
+ return _exportPort;
+}
+- (uint64_t)labelTraceID {(void)self.eventPort;return _traceID;}
+// Tier 4A intra-process handle backed by a local Mach port registered in gSharedEventPorts.
+// Same-process callers (e.g. ANGLE/Dawn/Skia sharing within one GPU process) import it via newSharedEventWithHandle:;
+// cross-process ports miss gSharedEventPorts and log gMissing so we observe whether Tier 4B kernel tokens are needed.
 static std::atomic<uint64_t> gSharedEventHandleCalls{0};
 - (MTLSharedEventHandle *)newSharedEventHandle {
  const uint64_t hits=gSharedEventHandleCalls.fetch_add(1,std::memory_order_relaxed)+1;
  if(gPhase1 && hits==1) os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 NBSharedEvent::newSharedEventHandle hit");
- if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (cross-process)");
- return nil;
+ Class cls=NSClassFromString(@"MTLSharedEventHandle");
+ if(!cls || class_getInstanceSize(cls)!=16 || !self.eventPort) {
+  if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (abi)");
+  return nil;
+ }
+ return [[cls alloc] initWithSharedEvent:self];
 }
 @end
 static void notified(void *context,uint64_t value) {
@@ -2389,6 +2456,8 @@ struct SingleSampleCopy {
  NmbTexture *source,*destination;
  uint64_t sourceLevel,sourceSlice,destinationLevel,destinationSlice;
  std::array<uint64_t,3> sourceOrigin,destinationOrigin,size;
+ uint8_t slot;
+ bool active;
 };
 struct DrawStateNote;
 @interface NBEncoder : NBObject {
@@ -3301,12 +3370,17 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   if(!handle){[enc->_commandBuffer refuse:@"endEncoding twice"];return;}
   if(__builtin_expect(!nmb_encoder_end(handle),0)){[enc check:false what:"endEncoding"];return;}
   if(__builtin_expect(enc->_resolveCopies && !enc->_resolveCopies->empty(),0)) {
-   NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
-   if(!blit){[enc check:false what:"single-sample resolve"];return;}
-   for(const auto &c:*enc->_resolveCopies)
-    encCheck(enc,nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
-      c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()),"single-sample resolve");
-   encCheck(enc,nmb_encoder_end(blit),"single-sample resolve end");
+   bool anyActive=false;
+   for(const auto &c:*enc->_resolveCopies)if(c.active){anyActive=true;break;}
+   if(anyActive) {
+    NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
+    if(!blit){[enc check:false what:"single-sample resolve"];delete enc->_resolveCopies;enc->_resolveCopies=nullptr;return;}
+    for(const auto &c:*enc->_resolveCopies)
+     if(c.active)
+      encCheck(enc,nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+        c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()),"single-sample resolve");
+    encCheck(enc,nmb_encoder_end(blit),"single-sample resolve end");
+   }
    delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
   }
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3548,7 +3622,7 @@ static inline bool feDedupEnabled() {
  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
  // OPT-FE Tier 1: native raster state (zero-init matches MTLCullModeNone=0,
  // MTLWindingClockwise=0, MTLTriangleFillModeFill=0) and per-encoder state dedup cache.
- uint64_t _cullMode,_frontFacingWinding,_triangleFillMode;
+ uint64_t _cullMode,_frontFacingWinding,_triangleFillMode,_depthClipMode;
  uint64_t _lastViewport1[6];
  uint64_t _lastScissor1[4];
  const void *_lastPipeline;
@@ -3731,9 +3805,52 @@ static inline bool feDedupEnabled() {
 }
 - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
- static std::atomic<bool> told{false};
- if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
+ const uint64_t v=(uint64_t)mode;
+ if(feDedupEnabled() && v<=MTLDepthClipModeClamp && _depthClipMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ _depthClipMode=v;
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:v];
+ __unsafe_unretained NBRenderEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,v]{
+  encCheck(enc,nmb_render_set_depth_clip_mode(enc->_handle,v),"setDepthClipMode");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
+static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc,uint8_t slot,uint64_t action) {
+ if(!singleSample() || !enc->_resolveCopies)return action;
+ bool hasSlot=false;
+ for(const auto &c:*enc->_resolveCopies)if(c.slot==slot){hasSlot=true;break;}
+ if(!hasSlot)return action;
+ const bool wantCopy=(action==MTLStoreActionMultisampleResolve || action==MTLStoreActionStoreAndMultisampleResolve || action==MTLStoreActionUnknown);
+ for(auto &c:*enc->_resolveCopies)if(c.slot==slot)c.active=wantCopy;
+ return wantCopy?(uint64_t)MTLStoreActionStore:action;
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+ const uint64_t rawAction=(uint64_t)action;
+ const uint32_t slot=(uint32_t)index;
+ __unsafe_unretained NBRenderEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,rawAction,slot]{
+  const uint64_t runtimeAction=slot<8?updateSingleSampleStoreAction(enc,(uint8_t)slot,rawAction):rawAction;
+  encCheck(enc,nmb_render_set_color_store_action(enc->_handle,runtimeAction,slot),"setColorStoreAction");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+}
+- (void)setDepthStoreAction:(MTLStoreAction)action {
+ const uint64_t rawAction=(uint64_t)action;
+ __unsafe_unretained NBRenderEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,rawAction]{
+  const uint64_t runtimeAction=updateSingleSampleStoreAction(enc,8,rawAction);
+  encCheck(enc,nmb_render_set_depth_store_action(enc->_handle,runtimeAction),"setDepthStoreAction");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+}
+- (void)setStencilStoreAction:(MTLStoreAction)action {
+ const uint64_t rawAction=(uint64_t)action;
+ __unsafe_unretained NBRenderEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,rawAction]{
+  const uint64_t runtimeAction=updateSingleSampleStoreAction(enc,9,rawAction);
+  encCheck(enc,nmb_render_set_stencil_store_action(enc->_handle,runtimeAction),"setStencilStoreAction");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {(void)options;(void)index;}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
  ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
 }
@@ -4529,9 +4646,7 @@ static char kUserDictionaryKey;
    if(pixels>=2000000)gFullScreenPasses++;
   }
  }
- unsigned traceAttachment=0;
- auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
-  const unsigned attachmentIndex=traceAttachment++;
+ auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out,unsigned attachmentIndex)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
@@ -4543,18 +4658,19 @@ static char kUserDictionaryKey;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
    [self own:resolve];[self noteSurfaceWrite:resolve];if(resolve.surface)[_surfaces addObject:resolve];
    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
+   const bool unknown=a.storeAction==MTLStoreActionUnknown;
    if(singleSample()) {
-    if(resolves) {
-     if(a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
+    if(resolves || unknown) {
+     if(resolves && a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
       // The source is discarded, so draw into the final attachment directly.
       out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
      } else {
-      // Load and StoreAndResolve retain the source's contents across passes.
+      // Load, StoreAndResolve, and deferred StoreActionUnknown retain the source and copy at endEncoding.
       const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
       const uint64_t layers=d.renderTargetArrayLength?d.renderTargetArrayLength:1;
       for(uint64_t layer=0;layer<layers;layer++)
        resolveCopies.push_back({texture.handle,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
-          {0,0,a.depthPlane},{0,0,a.resolveDepthPlane},{width,height,1}});
+          {0,0,a.depthPlane},{0,0,a.resolveDepthPlane},{width,height,1},(uint8_t)attachmentIndex,true});
      }
      out.store=MTLStoreActionStore;
     }
@@ -4602,7 +4718,7 @@ static char kUserDictionaryKey;
      if(!tex)continue;
     }
     MTLRenderPassColorAttachmentDescriptor *c=(__bridge MTLRenderPassColorAttachmentDescriptor *)obj;
-    if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
+    if(!attachment(c,pass.colors[i],i)){[self refuse:@"foreign color attachment"];return nil;}
     if(pass.colors[i].texture) {
      const MTLClearColor cc=c.clearColor;
      pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
@@ -4620,7 +4736,7 @@ static char kUserDictionaryKey;
     }
     if(!skip) {
      MTLRenderPassDepthAttachmentDescriptor *da=(__bridge MTLRenderPassDepthAttachmentDescriptor *)dObj;
-     if(!attachment(da,pass.depth)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+     if(!attachment(da,pass.depth,8)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
      if(pass.depth.texture){pass.depth.clear[0]=da.clearDepth;pass.depth.resolve_filter=da.depthResolveFilter;}
     }
    }
@@ -4634,7 +4750,7 @@ static char kUserDictionaryKey;
     }
     if(!skip) {
      MTLRenderPassStencilAttachmentDescriptor *sa=(__bridge MTLRenderPassStencilAttachmentDescriptor *)sObj;
-     if(!attachment(sa,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+     if(!attachment(sa,pass.stencil,9)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
      if(pass.stencil.texture){pass.stencil.clear[0]=sa.clearStencil;pass.stencil.resolve_filter=sa.stencilResolveFilter;}
     }
    }
@@ -4643,7 +4759,7 @@ static char kUserDictionaryKey;
  if(!usedFastLayout) {
   for(unsigned i=0;i<8;i++) {
    MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
-   if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
+   if(!attachment(c,pass.colors[i],i)){[self refuse:@"foreign color attachment"];return nil;}
    if(pass.colors[i].texture) {
     const MTLClearColor cc=c.clearColor;
     pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
@@ -4652,7 +4768,7 @@ static char kUserDictionaryKey;
   }
   MTLRenderPassDepthAttachmentDescriptor *da=d.depthAttachment;
   MTLRenderPassStencilAttachmentDescriptor *sa=d.stencilAttachment;
-  if(!attachment(da,pass.depth) || !attachment(sa,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+  if(!attachment(da,pass.depth,8) || !attachment(sa,pass.stencil,9)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
   if(pass.depth.texture){pass.depth.clear[0]=da.clearDepth;pass.depth.resolve_filter=da.depthResolveFilter;}
   if(pass.stencil.texture){pass.stencil.clear[0]=sa.clearStencil;pass.stencil.resolve_filter=sa.stencilResolveFilter;}
  }
@@ -4961,6 +5077,13 @@ static char kUserDictionaryKey;
  }
  const uint32_t cpuStart=threadCpuUs();
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+ if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {
+  // Non-WS command buffer wrote an IOSurface (e.g. CAMetalLayer presentsWithTransaction=YES).
+  // Wait for GPU completion directly via nmb_command_buffer_wait() so WindowServer (ring=0)
+  // cannot sample an in-flight ring=1 IOSurface, without blocking on _handlers.
+  if(nmb_command_buffer_wait(_handle,0)!=0)
+   NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
+ }
  {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
@@ -5786,8 +5909,14 @@ static void fillBaseLimits(id device);
 // Car Chase (UNSUPPORTED_TC_TYPE: ASTC is iOS_GPUFamily2_v1) and turn off tessellation. macOS and tvOS sets are not this platform.
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set {
  static const uint8_t families[]={1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};   // MTLFeatureSet_iOS_GPUFamily1_v1 (0) to iOS_GPUFamily5_v1 (16)
- if((NSUInteger)set>=sizeof families)return NO;
- return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[set]-1)];
+ const NSUInteger raw=(NSUInteger)set;
+ if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];
+ // macOS feature sets (Metal/MTLDevice.h):
+ // 10000=macOS_GPUFamily1_v1, 10001=v2, 10002=ReadWriteTextureTier2, 10003=v3, 10004=v4, 10005=macOS_GPUFamily2_v1
+ if(raw==10002)return [(id<MTLDevice>)self readWriteTextureSupport]>=MTLReadWriteTextureTier2;
+ if(raw>=10000 && raw<=10004)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)2001];
+ if(raw==10005)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)2002];
+ return NO;
 }
 // The original discovery (_MTLAddDevice) runs these four on every device it registers. The target's own versions fill the base class's limits
 // and feature tables from a hardware profile (`featureProfile`, `indirectArgumentBufferCapabilities`, a table of Apple GPUs) that this device
@@ -5820,6 +5949,20 @@ static void fillBaseLimits(id device);
 }
 // The options only choose Apple's event storage; the event is the same.
 - (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle {
+ if(!handle || ![handle isKindOfClass:[MTLSharedEventHandle class]])return nil;
+ const mach_port_t port=handle.eventPort;
+ if(port==MACH_PORT_NULL || port==MACH_PORT_DEAD)return nil;
+ NBSharedEvent *found=nil;
+ {
+  std::lock_guard<std::mutex> hold(gSharedEventPortLock);
+  auto it=gSharedEventPorts.find(port);
+  if(it!=gSharedEventPorts.end())found=it->second.target;
+ }
+ if(found)return (id<MTLSharedEvent>)found;
+ if(gMissing)gMissing("NBDevice","newSharedEventWithHandle (cross-process)");
+ return nil;
+}
 - (id<MTLFence>)newFence {
  NmbFence *handle=nmb_fence_new(gDevice);if(!handle)return nil;
  NBFence *fence=[NBFence new];fence.handle=handle;return (id<MTLFence>)fence;
@@ -6387,13 +6530,18 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 }
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
-static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
-static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
+static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
   Dl_info caller;
   if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
  }
  return gFamilyAnswer(self,_cmd,family);
+}
+static BOOL (*gSampleCountAnswer)(id,SEL,NSUInteger);
+static BOOL sampleCountAnswer(id self,SEL _cmd,NSUInteger count) {
+ if(singleSample() && honestSamplesEnabled())return count==1;
+ return gSampleCountAnswer(self,_cmd,count);
 }
 // The base class keeps its limits in one plain structure inside the device object ([device limits] returns its address) and its own getters
 // read their fields from it. This device answers the getters itself, but macOS's IconRendering reads the 2D texture bounds from the structure:
@@ -6464,6 +6612,7 @@ static void installAnswers(Class cls) {
    // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
    // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
    if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;
+   if(!strcmp(name,"supportsTexture2DMultisampleArray") && singleSample() && honestSamplesEnabled())value=0;
    gAnswers[sel]=value;
    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
    break;
@@ -6472,8 +6621,12 @@ static void installAnswers(Class cls) {
   }
  }
  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
-  gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
+  gFamilyAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(family);
   method_setImplementation(family,(IMP)familyForCaller);
+ }
+ if(Method sampleCount=class_getInstanceMethod(cls,@selector(supportsTextureSampleCount:))) {
+  gSampleCountAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(sampleCount);
+  method_setImplementation(sampleCount,(IMP)sampleCountAnswer);
  }
 }
 

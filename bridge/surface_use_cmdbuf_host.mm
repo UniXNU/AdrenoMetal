@@ -380,6 +380,10 @@ bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]) { return tru
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp) { return true; }
 bool nmb_render_set_line_width(NmbEncoder *, float width) { return true; }
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset) { return true; }
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode) { (void)mode; return true; }
+bool nmb_render_set_color_store_action(NmbEncoder *, uint64_t action, uint32_t index) { (void)action; (void)index; return true; }
+bool nmb_render_set_depth_store_action(NmbEncoder *, uint64_t action) { (void)action; return true; }
+bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action) { (void)action; return true; }
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance) { return true; }
 bool nmb_render_draw_indexed(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset, uint32_t instances, int32_t base_vertex, uint32_t base_instance) { return true; }
 bool nmb_render_set_tessellation_factor_buffer(NmbEncoder *, NmbBuffer *, uint64_t offset, uint64_t instance_stride) { return true; }
