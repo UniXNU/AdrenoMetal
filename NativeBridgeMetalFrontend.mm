@@ -238,17 +238,37 @@ static NBQueuePriorities gQueuePriorities;
 static std::mutex gPriorityLock;
 // Every diagnostic of this process (the frame trace, the sampler, Turnip's pass stamps and submission ring, the runtime's stage ring) runs only
 // with SHENG_DIAG set, which the plugin sets from the boot argument diag=1 before the device opens (NativeAdrenoMetalPlugin.mm).
-static bool diagOn() {static const bool on=getenv("SHENG_DIAG")!=nullptr;return on;}
-static bool cpuProfOn() {
- static std::atomic<int> cached{-1};
- int v=cached.load(std::memory_order_relaxed);
- if(v<0) {
-  const char *env=getenv("METAL2VULKAN_CPU_PROF");
-  v=(env && strcmp(env,"1")==0)?1:0;
-  cached.store(v,std::memory_order_relaxed);
+// M4.8 R2-4: Unified hot-path diagnostic bitmask (one relaxed load + branch replaces 5 separate __cxa_guard / atomic checks on 16M+ Metal calls).
+enum { kHotDiagDiag = 1 << 0, kHotDiagCpuProf = 1 << 1, kHotDiagDump = 1 << 2, kHotDiagDrawStats = 1 << 3 };
+static std::atomic<int> gHotDiagBits{-1};
+static uint32_t gDumpFirst = 0, gDumpCount = 0;
+static __attribute__((noinline)) int initHotDiagBits() {
+ static std::mutex lock;
+ std::lock_guard<std::mutex> g(lock);
+ int v = gHotDiagBits.load(std::memory_order_acquire);
+ if (v >= 0) return v;
+ int bits = 0;
+ if (getenv("SHENG_DIAG") != nullptr) bits |= kHotDiagDiag;
+ const char *prof = getenv("METAL2VULKAN_CPU_PROF");
+ if (prof && strcmp(prof, "1") == 0) bits |= kHotDiagCpuProf;
+ unsigned first = 0, count = 0;
+ const char *dump = getenv("NATIVE_METAL_DUMP_CB");
+ if (dump && sscanf(dump, "%u:%u", &first, &count) >= 1 && first != 0) {
+  gDumpFirst = first;
+  gDumpCount = count ? count : 1u;
+  bits |= kHotDiagDump;
  }
- return v!=0;
+ if (access("/private/var/ngpu/debug/draw-stats", F_OK) == 0) bits |= kHotDiagDrawStats;
+ gHotDiagBits.store(bits, std::memory_order_release);
+ return bits;
 }
+static inline int hotDiagBits() {
+ int v = gHotDiagBits.load(std::memory_order_relaxed);
+ return __builtin_expect(v < 0, 0) ? initHotDiagBits() : v;
+}
+static inline bool diagOn() { return __builtin_expect((hotDiagBits() & kHotDiagDiag) != 0, 0); }
+static inline bool cpuProfOn() { return __builtin_expect((hotDiagBits() & kHotDiagCpuProf) != 0, 0); }
+static inline bool drawStatsOn() { return __builtin_expect((hotDiagBits() & kHotDiagDrawStats) != 0, 0); }
 static inline uint64_t cpuProfNowNs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
 static inline uint64_t cpuProfThreadCpuNs() {return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);}
 struct CpuProfFront {
@@ -265,9 +285,11 @@ static thread_local uint64_t tCpuProfMetalNs=0;
 static thread_local uint32_t tCpuProfMetalDepth=0;
 struct MetalTimeScope {
  bool active;
+ bool entered;
  uint64_t t0;
- inline MetalTimeScope() : active(false), t0(0) {
+ inline MetalTimeScope() : active(false), entered(false), t0(0) {
   if (__builtin_expect(cpuProfOn(), 0)) {
+   entered = true;
    if (tCpuProfMetalDepth++ == 0) {
     active = true;
     t0 = cpuProfNowNs();
@@ -275,10 +297,8 @@ struct MetalTimeScope {
   }
  }
  inline ~MetalTimeScope() {
-  if (__builtin_expect(active, 0)) {
-   tCpuProfMetalNs += (cpuProfNowNs() - t0);
-   tCpuProfMetalDepth--;
-  } else if (__builtin_expect(cpuProfOn() && tCpuProfMetalDepth > 0, 0)) {
+  if (__builtin_expect(entered, 0)) {
+   if (active) tCpuProfMetalNs += (cpuProfNowNs() - t0);
    tCpuProfMetalDepth--;
   }
  }
@@ -2504,23 +2524,24 @@ struct DrawStateNote;
 // rows spread down it: where a frame goes black or wrong, the first texture that does names the pass.
 static std::atomic<uint64_t> gAppCommits;
 static std::pair<uint32_t,uint32_t> dumpRange() {
- static const std::pair<uint32_t,uint32_t> range=[]{
-  unsigned first=0,count=0;const char *v=getenv("NATIVE_METAL_DUMP_CB");
-  if(v && sscanf(v,"%u:%u",&first,&count)>=1)return std::make_pair((uint32_t)first,(uint32_t)(count?count:1));
-  return std::make_pair(0u,0u);
- }();
- return range;
+ if(__builtin_expect((hotDiagBits() & kHotDiagDump) == 0, 1)) return std::make_pair(0u,0u);
+ std::atomic_thread_fence(std::memory_order_acquire);
+ return std::make_pair(gDumpFirst, gDumpCount);
 }
-// Whether a command buffer being encoded now may be one to dump: its number is not known until it commits, and others may commit first.
-static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
- const auto range=dumpRange();
- if(!range.first || commandBuffer.dumpReadback)return false;
+static __attribute__((noinline)) bool dumpMaybeSlow(NBCommandBuffer *commandBuffer) {
+ std::atomic_thread_fence(std::memory_order_acquire);
+ if(!gDumpFirst || commandBuffer.dumpReadback)return false;
  if(commandBuffer.dumpCapture)return true;
  const uint64_t next=gAppCommits.load()+1;
- const bool capture=next+16>=range.first && next<(uint64_t)range.first+range.second;
+ const bool capture=next+16>=gDumpFirst && next<(uint64_t)gDumpFirst+gDumpCount;
  // Keep a selected buffer's complete encoding when other buffers commit before it.
  if(capture)commandBuffer.dumpCapture=YES;
  return capture;
+}
+// Whether a command buffer being encoded now may be one to dump: its number is not known until it commits, and others may commit first.
+static inline bool dumpMaybe(NBCommandBuffer *commandBuffer) {
+ if(__builtin_expect((hotDiagBits() & kHotDiagDump) == 0, 1))return false;
+ return dumpMaybeSlow(commandBuffer);
 }
 static bool dumpAtPassEnd() {
  static const bool enabled=getenv("NATIVE_METAL_DUMP_PASS")!=nullptr;
@@ -3253,7 +3274,7 @@ static void noteFormats(uint64_t key) {
 done:
  if(prof) tCpuProfNoteFmtNs+=(cpuProfNowNs()-t0);
 }
-static const bool gDrawStats=access("/private/var/ngpu/debug/draw-stats",F_OK)==0;
+// drawStatsOn() folded into unified hotDiagBits() / drawStatsOn() (M4.8 R2-4).
 enum : uint32_t {kDSPipeline=1,kDSBuffer=2,kDSOffset=4,kDSBytes=8,kDSTexture=16,kDSSampler=32,kDSDepth=64,kDSViewport=128,kDSOther=256,kDSFirst=512};
 struct DrawStateNote {std::unordered_map<uint32_t,std::pair<uintptr_t,uint64_t>> bound;uint32_t changed=kDSFirst;};
 static std::atomic<uint64_t> gDSMasks[1024],gDSDraws,gDSRebinds;
@@ -3460,7 +3481,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  MetalTimeScope mtlScope;
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
  if(buffer)[_commandBuffer own:buffer];
- if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+ if(drawStatsOn())[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
  __unsafe_unretained NBEncoder *enc=self;
  NmbBuffer *bHandle=buffer?((NBBuffer *)buffer).handle:nullptr;
@@ -3472,7 +3493,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
  MetalTimeScope mtlScope;
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
- if(gDrawStats)[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
+ if(drawStatsOn())[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
  static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
  const bool captureInput=stage==2 && captureInputs;
  if(texture && ((stage==0 && (texture.usage&MTLTextureUsageShaderWrite)) || captureInput) && dumpMaybe(_commandBuffer)) {
@@ -3516,7 +3537,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
  if(sampler)[_commandBuffer own:sampler];
  if(dumpMaybe(_commandBuffer))[self dumpBind:sampler index:index stage:stage+8];
- if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
+ if(drawStatsOn())[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
  __unsafe_unretained NBEncoder *enc=self;
  NmbSampler *sHandle=sampler?((NBSampler *)sampler).handle:nullptr;
  const uint32_t idx=(uint32_t)index;
@@ -3533,7 +3554,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
  MetalTimeScope mtlScope;
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
- if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+ if(drawStatsOn())[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
  const uint32_t idx=(uint32_t)index;
  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
  if(__builtin_expect(!diagOn(),1)) {
@@ -3564,7 +3585,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
  }
- if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
+ if(drawStatsOn())[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
  __unsafe_unretained NBEncoder *enc=self;
  const uint32_t idx=(uint32_t)index;
  encodeLaterPinned(enc,[enc,stage,offset,idx]{
@@ -3680,7 +3701,7 @@ static inline bool feDedupEnabled() {
  MetalTimeScope mtlScope;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(dumpRange().first)self.dumpPipeline=state;
- if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+ if(drawStatsOn())[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
  const void *ptr=(__bridge const void *)state;
  if(feDedupEnabled() && _hasPipeline && _lastPipeline==ptr)return;
  if(__builtin_expect(diagOn(),0))noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
@@ -3728,7 +3749,7 @@ static inline bool feDedupEnabled() {
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(dumpRange().first)self.dumpDepth=state;
- if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
+ if(drawStatsOn())[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
  const void *ptr=(__bridge const void *)state;
  if(feDedupEnabled() && _hasDepthStencil && _lastDepthStencil==ptr)return;
  _hasDepthStencil=true;_lastDepthStencil=ptr;
@@ -3745,7 +3766,7 @@ static inline bool feDedupEnabled() {
  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
- if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(drawStatsOn())[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
  if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
  memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
  __unsafe_unretained NBEncoder *enc=self;
@@ -3781,7 +3802,7 @@ static inline bool feDedupEnabled() {
  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
- if(gDrawStats)[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(drawStatsOn())[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
  if(feDedupEnabled() && _hasScissor1 && memcmp(_lastScissor1,values.data(),sizeof _lastScissor1)==0)return;
  [self noteScissor:&r count:1];
  memcpy(_lastScissor1,values.data(),sizeof _lastScissor1);_hasScissor1=true;
@@ -3796,7 +3817,7 @@ static inline bool feDedupEnabled() {
  const uint64_t cull=_cullMode,winding=_frontFacingWinding,fill=_triangleFillMode;
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
                                                  cull,winding,fill]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
  __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,cull,winding,fill]{
   encCheck(enc,nmb_render_set_raster(enc->_handle,cull,winding,fill),"raster state");
@@ -3804,28 +3825,28 @@ static inline bool feDedupEnabled() {
 }
 - (void)setCullMode:(MTLCullMode)m {
  const uint64_t v=(uint64_t)m;
- if(feDedupEnabled() && v<=MTLCullModeBack && _cullMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ if(feDedupEnabled() && v<=MTLCullModeBack && _cullMode==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
  _cullMode=v;[self raster];
 }
 - (void)setFrontFacingWinding:(MTLWinding)w {
  const uint64_t v=(uint64_t)w;
- if(feDedupEnabled() && v<=MTLWindingCounterClockwise && _frontFacingWinding==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ if(feDedupEnabled() && v<=MTLWindingCounterClockwise && _frontFacingWinding==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
  _frontFacingWinding=v;[self raster];
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)f {
  const uint64_t v=(uint64_t)f;
- if(feDedupEnabled() && v<=MTLTriangleFillModeLines && _triangleFillMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ if(feDedupEnabled() && v<=MTLTriangleFillModeLines && _triangleFillMode==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
  _triangleFillMode=v;[self raster];
 }
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }
 - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
  const uint64_t v=(uint64_t)mode;
- if(feDedupEnabled() && v<=MTLDepthClipModeClamp && _depthClipMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ if(feDedupEnabled() && v<=MTLDepthClipModeClamp && _depthClipMode==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
  _depthClipMode=v;
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:v];
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:v];
  __unsafe_unretained NBRenderEncoder *enc=self;
  encodeLaterPinned(enc,[enc,v]{
   encCheck(enc,nmb_render_set_depth_clip_mode(enc->_handle,v),"setDepthClipMode");
@@ -3907,12 +3928,12 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
  ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
 }
-- (void)setStencilReferenceValue:(uint32_t)v {if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+- (void)setStencilReferenceValue:(uint32_t)v {if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
- const std::array<float,4> c={r,g,b,a};if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ const std::array<float,4> c={r,g,b,a};if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
 }
 // NATIVE_METAL_SKIP_DRAWS=PASS:FIRST:LAST: every command buffer's render pass PASS (counted from 1) leaves out its draws FIRST..LAST
 // (counted from 1), to find which draws make what a frame shows.
@@ -3929,7 +3950,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  MetalTimeScope mtlScope;
  if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
+ gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
                  (unsigned long)i,(unsigned long)b]];
  __unsafe_unretained NBEncoder *enc=self;
@@ -3950,7 +3971,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer own:b];
  if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
+ gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer)) {
   if(dumpShown(self.dumpDraws+1)) {
    const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
@@ -3996,7 +4017,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
           points:(id<MTLBuffer>)ci offset:(NSUInteger)co instances:(NSUInteger)instances base:(NSUInteger)base indirect:(id<MTLBuffer>)ib offset:(NSUInteger)io {
  if(![self own:pi what:@"patch index buffer"] || ![self own:ci what:@"control point index buffer"] || ![self own:ib what:@"indirect buffer"])return;
  if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
+ gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
                  (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
  ENCODE([self check:nmb_render_draw_patches(self.handle,(uint32_t)points,(uint32_t)start,(uint32_t)count,pi?[(NBBuffer *)pi handle]:nullptr,po,

@@ -1,0 +1,314 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 001b381f7..1b12ab3c6 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -77,6 +77,8 @@ pub(crate) struct BufferInner {
+     /// Its textures over it in images of their own, as a Managed buffer with a device copy keeps
+     /// them (`crate::over::ManagedOvers`); a capture of its ranges holds them too.
+     overs: Arc<ManagedOvers>,
++    /// Cached OBS-3 imported host-memory range (`None` for owned or Managed `DeviceCopy` buffers).
++    host_import: Option<crate::obs3::ImportedRange>,
+ }
+ 
+ /// A Managed buffer's device copy: `len` bytes at `offset` in a Private block the consumer placed
+@@ -120,19 +122,18 @@ impl Drop for DeviceCopy {
+ impl BufferInner {
+     /// If GPU commands reach this buffer directly inside an imported `HostMemory` block (i.e. not
+     /// via a Managed private `DeviceCopy`), returns `(memory, start, end, total_mem_len)`.
++    #[inline(always)]
+     pub(crate) fn host_import_range(&self) -> Option<crate::obs3::ImportedRange> {
+-        if self.copy.is_some() {
+-            return None;
+-        }
+-        self.host_block_import_subrange(0, self.length)
++        self.host_import
+     }
+ 
+     /// Subrange `[offset, offset + len)` within this buffer if directly backed by imported host memory.
++    #[inline(always)]
+     pub(crate) fn host_import_subrange(&self, offset: u64, len: u64) -> Option<crate::obs3::ImportedRange> {
+-        if self.copy.is_some() {
+-            return None;
+-        }
+-        self.host_block_import_subrange(offset, len)
++        let (mem, base_start, _, mem_end) = self.host_import?;
++        let start = base_start.saturating_add(offset);
++        let end = start.saturating_add(len).min(mem_end);
++        Some((mem, start, end, mem_end))
+     }
+ 
+     /// Subrange `[offset, offset + len)` of the buffer's host block (including Managed CPU block).
+@@ -532,6 +533,16 @@ impl BufferInner {
+         core.counters.rise_by(gauge, length);
+         let place = (heap.as_ref())
+             .map(|heap| Placement::new(heap, offset, offset.saturating_add(length), None));
++        let host_import = if copy.is_some() {
++            None
++        } else {
++            block.memory.host_import_memory().map(|(mem, base, block_len)| {
++                let mem_end = base.saturating_add(block_len);
++                let start = base.saturating_add(offset);
++                let end = start.saturating_add(length).min(mem_end);
++                (mem, start, end, mem_end)
++            })
++        };
+         Arc::new(BufferInner {
+             core: Arc::clone(core),
+             id: core.ids.take(),
+@@ -543,6 +554,7 @@ impl BufferInner {
+             contents,
+             copy,
+             overs: Arc::default(),
++            host_import,
+         })
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index d0864f3ad..b443091b4 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1627,10 +1627,14 @@ impl Building {
+         }
+     }
+ 
++    #[inline(always)]
+     pub(crate) fn record_manifest_buffer(&mut self, buffer: &BufferInner, access: Access) {
+-        self.record_manifest_range(buffer.host_import_range(), access);
++        if let Some(range) = buffer.host_import_range() {
++            self.record_manifest_range(Some(range), access);
++        }
+     }
+ 
++    #[inline(always)]
+     pub(crate) fn record_manifest_buffer_subrange(
+         &mut self,
+         buffer: &BufferInner,
+@@ -1638,11 +1642,16 @@ impl Building {
+         len: u64,
+         access: Access,
+     ) {
+-        self.record_manifest_range(buffer.host_import_subrange(offset, len), access);
++        if let Some(range) = buffer.host_import_subrange(offset, len) {
++            self.record_manifest_range(Some(range), access);
++        }
+     }
+ 
++    #[inline(always)]
+     pub(crate) fn record_manifest_texture(&mut self, texture: &TextureInner, access: Access) {
+-        self.record_manifest_range(texture.host_import_range(), access);
++        if let Some(range) = texture.host_import_range() {
++            self.record_manifest_range(Some(range), access);
++        }
+     }
+ 
+     pub(crate) fn mark_manifest_incomplete(&mut self, reason: u32) {
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+index f3e909fd6..56a496f56 100644
+--- a/crates/metal2vulkan-runtime/src/obs3.rs
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -179,6 +179,7 @@ pub(crate) struct AccessManifest {
+     pub(crate) reasons: u32,
+     pub(crate) entries: Vec<ImportedAccess>,
+     pub(crate) last_idx: usize,
++    last_hit: (vk::DeviceMemory, u64, u64, u32),
+ }
+ 
+ impl Default for AccessManifest {
+@@ -188,6 +189,7 @@ impl Default for AccessManifest {
+             reasons: 0,
+             entries: Vec::new(),
+             last_idx: 0,
++            last_hit: (vk::DeviceMemory::null(), 0, 0, 0),
+         }
+     }
+ }
+@@ -210,6 +212,13 @@ impl AccessManifest {
+         if access == 0 || memory == vk::DeviceMemory::null() || memory_len == 0 {
+             return;
+         }
++        if self.last_hit.0 == memory
++            && self.last_hit.1 == start
++            && self.last_hit.2 == end
++            && (self.last_hit.3 & access) == access
++        {
++            return;
++        }
+         let lo = start & !4095u64;
+         let hi_raw = end.saturating_add(4095) & !4095u64;
+         let hi = hi_raw.min(memory_len);
+@@ -221,6 +230,7 @@ impl AccessManifest {
+                 existing.offset = existing.offset.min(lo);
+                 existing.end = existing.end.max(hi);
+                 existing.access |= access;
++                self.last_hit = (memory, start, end, existing.access);
+                 return;
+             }
+         }
+@@ -230,6 +240,7 @@ impl AccessManifest {
+                 existing.end = existing.end.max(hi);
+                 existing.access |= access;
+                 self.last_idx = idx;
++                self.last_hit = (memory, start, end, existing.access);
+                 return;
+             }
+         }
+@@ -244,6 +255,7 @@ impl AccessManifest {
+             end: hi,
+             access,
+         });
++        self.last_hit = (memory, start, end, access);
+     }
+ 
+     pub(crate) fn record_range(&mut self, range: Option<ImportedRange>, access: Access) {
+@@ -270,6 +282,7 @@ impl AccessManifest {
+     }
+ 
+     pub(crate) fn merge(&mut self, other: &AccessManifest) {
++        self.last_hit = (vk::DeviceMemory::null(), 0, 0, 0);
+         self.complete &= other.complete;
+         self.reasons |= other.reasons;
+         for e in &other.entries {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ff74da3ca..e36bb428e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -390,6 +390,8 @@ pub(crate) struct TextureInner {
+     default_attachment_view: std::sync::atomic::AtomicU64,
+     /// Optional `IOSurfaceGetSeed` coherence tracker for imported `Over` shadow textures.
+     over_seed: Option<Arc<OverSeedState>>,
++    /// M4.8 R2-3: cached OBS-3 imported host-memory range (`None` for private/owned/`Form::Copied`).
++    host_import: Option<crate::obs3::ImportedRange>,
+     /// Its view of its image's shadow, where a draw may read an attachment through it on a device
+     /// without the attachment feedback loop (`crate::shadow`): the sampled view's own type,
+     /// mapping and range, and the view once a draw read through it, which its second element
+@@ -1702,6 +1704,7 @@ impl Device {
+             }
+             None => None,
+         };
++        let host_import = TextureInner::compute_image_host_import(&image, None);
+         let inner = TextureInner {
+             core: Arc::clone(core),
+             descriptor: d,
+@@ -1721,6 +1724,7 @@ impl Device {
+             attachments: Mutex::new(Vec::new()),
+             default_attachment_view: std::sync::atomic::AtomicU64::new(0),
+             over_seed: None,
++            host_import,
+             shadow: None,
+             levels: Mutex::new(None),
+         };
+@@ -2027,6 +2031,7 @@ impl Device {
+             None => None,
+         };
+         let views_usage = plan.own_views(image.usage);
++        let host_import = TextureInner::compute_image_host_import(&image, named.as_ref());
+         let inner = TextureInner {
+             core: Arc::clone(core),
+             descriptor: d,
+@@ -2049,6 +2054,7 @@ impl Device {
+                 }),
+                 _ => None,
+             }),
++            host_import,
+             named,
+             view: None,
+             emulation: plan.emulation,
+@@ -4701,30 +4707,30 @@ impl TextureInner {
+         }
+     }
+ 
++    fn compute_image_host_import(
++        image: &Image,
++        named: Option<&Named>,
++    ) -> Option<crate::obs3::ImportedRange> {
++        let range = image.host_import_range()?;
++        if let Some(named) = named {
++            if let Some(place) = named.places.first() {
++                if let Some(tight) = named
++                    .buffer
++                    .host_import_subrange(place.offset, image.bytes)
++                {
++                    return Some(tight);
++                }
++            }
++        }
++        Some(range)
++    }
++
+     /// If GPU commands reach this texture directly in an imported `HostMemory` block (in-place
+     /// linear texture or texture buffer, NOT a pooled `Form::Copied` shadow image), returns the
+     /// `(VkDeviceMemory, start, end, total_mem_len)` range.
++    #[inline(always)]
+     pub(crate) fn host_import_range(&self) -> Option<crate::obs3::ImportedRange> {
+-        match &self.body {
+-            Body::Texels(_) => {
+-                let named = self.named.as_ref()?;
+-                named.buffer.host_import_range()
+-            }
+-            Body::Image(image) => {
+-                let range = image.host_import_range()?;
+-                if let Some(named) = &self.named {
+-                    if let Some(place) = named.places.first() {
+-                        if let Some(tight) = named
+-                            .buffer
+-                            .host_import_subrange(place.offset, image.bytes)
+-                        {
+-                            return Some(tight);
+-                        }
+-                    }
+-                }
+-                Some(range)
+-            }
+-        }
++        self.host_import
+     }
+ 
+     /// The block of the heap its image lies in, where it is a heap's texture: the block a
+@@ -5196,6 +5202,7 @@ impl Texture {
+                 ic3_meta: named.ic3_meta,
+             }
+         });
++        let view_host_import = TextureInner::compute_image_host_import(image, named.as_ref());
+         let view = TextureInner {
+             core: Arc::clone(&inner.core),
+             descriptor: TextureDescriptor {
+@@ -5225,6 +5232,7 @@ impl Texture {
+             attachments: Mutex::new(Vec::new()),
+             default_attachment_view: std::sync::atomic::AtomicU64::new(0),
+             over_seed: None,
++            host_import: view_host_import,
+             shadow,
+             levels: Mutex::new(None),
+         };
+@@ -6984,6 +6992,7 @@ impl Device {
+             im_meta: None,
+             ic3_meta: None,
+         };
++        let texel_host_import = named.buffer.host_import_range();
+         let inner = TextureInner {
+             core: Arc::clone(core),
+             descriptor: d,
+@@ -7011,6 +7020,7 @@ impl Device {
+             attachments: Mutex::new(Vec::new()),
+             default_attachment_view: std::sync::atomic::AtomicU64::new(0),
+             over_seed: None,
++            host_import: texel_host_import,
+             shadow: None,
+             levels: Mutex::new(None),
+         };
+@@ -7267,6 +7277,7 @@ impl Device {
+             }
+             None => None,
+         };
++        let host_import = TextureInner::compute_image_host_import(&image, None);
+         let inner = TextureInner {
+             core: Arc::clone(core),
+             descriptor: d,
+@@ -7286,6 +7297,7 @@ impl Device {
+             attachments: Mutex::new(Vec::new()),
+             default_attachment_view: std::sync::atomic::AtomicU64::new(0),
+             over_seed: None,
++            host_import,
+             shadow,
+             levels: Mutex::new(None),
+         };
