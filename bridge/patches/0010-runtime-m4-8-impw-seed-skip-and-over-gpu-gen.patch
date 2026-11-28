@@ -614,7 +614,7 @@ index 2d4d9d22b..ff74da3ca 100644
              if let Some(st) = inner.over_seed_state() {
                  st.invalidate();
              }
-+            if let Some((mem, _, _, _)) = inner.host_import_range() {
++            if let Some((mem, _, _, _)) = inner.host_import_range().or_else(|| inner.over().and_then(|b| b.host_import_range())) {
 +                inner.core.obs3_cpu_tags.bump_cpu_write_gen(mem);
 +            }
              let Some(buffer) = inner.over() else {
