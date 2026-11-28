@@ -378,6 +378,9 @@ static id deviceForPort(unsigned port) {
         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
         else unsetenv("METAL2VULKAN_FE_DEDUP");
+        // m2v-pass-fusion=1: enable OPT-PF Part A same-CB adjacent safe render-encoder fusion (default 0).
+        if (bootArgSet("m2v-pass-fusion=1")) setenv("METAL2VULKAN_PASS_FUSION", "1", 1);
+        else unsetenv("METAL2VULKAN_PASS_FUSION");
         // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
         if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
         else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");

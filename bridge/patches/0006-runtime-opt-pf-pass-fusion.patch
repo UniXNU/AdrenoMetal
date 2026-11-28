@@ -1,0 +1,1407 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index bf4dd6a1e..bb5ece9db 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -243,6 +243,8 @@ pub(crate) struct Building {
+     pub(crate) obs5_scene_id: u32,
+     pub(crate) obs5_frame_id: u32,
+     pub(crate) prev_render: Option<crate::counters::FusionEncoderSummary>,
++    /// OPT-PF Part A: open `vkCmdBeginRendering` parked from a fusible render encoder.
++    pub(crate) deferred_rendering: Option<crate::render_encoder::DeferredRendering>,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -462,6 +464,7 @@ impl CommandBuffer {
+                         obs5_scene_id: 0,
+                         obs5_frame_id: 0,
+                         prev_render: None,
++                        deferred_rendering: None,
+                     }),
+                     ended: None,
+                     times: Times::default(),
+@@ -482,6 +485,9 @@ impl CommandBuffer {
+     pub fn set_obs5_context(&self, scene_id: u32, frame_id: u32) {
+         let mut state = self.state();
+         if let Some(building) = state.building.as_mut() {
++            if building.obs5_scene_id != scene_id || building.obs5_frame_id != frame_id {
++                building.flush_deferred_rendering();
++            }
+             building.obs5_scene_id = scene_id;
+             building.obs5_frame_id = frame_id;
+         }
+@@ -613,6 +619,7 @@ impl CommandBuffer {
+                 return Err(Error::Refused(Refusal::DrawableSemaphoreRepeated));
+             }
+             drawable.present_turn()?;
++            building.flush_deferred_rendering();
+             building.keep_texture(drawable);
+             building.presents.push((drawable.clone(), ready));
+             Ok(())
+@@ -1001,7 +1008,14 @@ impl Building {
+     /// A command buffer that presents drawables records the moves of their images to the present
+     /// layout in its last segment's end barrier, a command buffer begun for them where the
+     /// segment has none, and the segment signals their semaphores.
++    pub(crate) fn flush_deferred_rendering(&mut self) {
++        if let Some(deferred) = self.deferred_rendering.take() {
++            crate::render_encoder::finish_deferred_rendering(self, deferred);
++        }
++    }
++
+     fn finish(&mut self) -> Result<(), Error> {
++        self.flush_deferred_rendering();
+         if self.nothing_for_gpu() {
+             return Ok(());
+         }
+@@ -1061,6 +1075,7 @@ impl Building {
+         moves: &[vk::ImageMemoryBarrier2<'_>],
+         end: Option<Pair>,
+     ) -> Result<(), Error> {
++        self.flush_deferred_rendering();
+         let core = Arc::clone(self.device.core());
+         match self.last().command {
+             Some(command) => {
+@@ -1097,6 +1112,7 @@ impl Building {
+     /// planes on: one kept after the signal is kept for the command that splits
+     /// ([`keep_texture`](Self::keep_texture)).
+     pub(crate) fn break_render_fusion(&mut self) {
++        self.flush_deferred_rendering();
+         if self.prev_render.take().is_some() && self.device.core().counters.phase1 {
+             self.device.core().counters.note_pf_broken_by_non_render();
+         }
+@@ -1115,6 +1131,7 @@ impl Building {
+     }
+ 
+     fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
++        self.break_render_fusion();
+         let last = self.last();
+         if last.command.is_some() || !last.signals.is_empty() {
+             self.split()?;
+@@ -1124,6 +1141,7 @@ impl Building {
+     }
+ 
+     fn signal(&mut self, event: &Arc<EventInner>, value: u64) {
++        self.break_render_fusion();
+         let signals = &mut self.last().signals;
+         match signals
+             .iter_mut()
+@@ -1137,6 +1155,7 @@ impl Building {
+     /// The current segment's command buffer, with the barrier owed recorded first, reaching what
+     /// the caller records next (`reach`). Commands after a signal go in a new segment.
+     pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
++        self.flush_deferred_rendering();
+         let command = self.current()?;
+         if self.owed {
+             self.barrier(command, reach);
+@@ -1148,6 +1167,7 @@ impl Building {
+     /// first that orders every earlier command before every later one and makes their writes
+     /// visible to them (a blit's): it pays what is owed, and the hazard sets start again.
+     pub(crate) fn ordered_command(&mut self) -> Result<vk::CommandBuffer, Error> {
++        self.flush_deferred_rendering();
+         let command = self.current()?;
+         self.owed = false;
+         self.owed_all = false;
+@@ -1198,6 +1218,9 @@ impl Building {
+         uses: &[(&Arc<Placement>, Access)],
+         rendering: bool,
+     ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
++        if !rendering {
++            self.flush_deferred_rendering();
++        }
+         if !rendering && !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -1311,6 +1334,7 @@ impl Building {
+     /// command, reaching every later command, or paid by the segment's end barrier where none
+     /// follows.
+     pub(crate) fn release_command(&mut self) -> Result<vk::CommandBuffer, Error> {
++        self.flush_deferred_rendering();
+         let command = self.current()?;
+         self.owe_pass();
+         Ok(command)
+@@ -1589,6 +1613,7 @@ impl Building {
+         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+         unbound: bool,
+     ) -> Result<(), Error> {
++        self.flush_deferred_rendering();
+         if !self.copies_over() {
+             return Ok(());
+         }
+@@ -1629,6 +1654,7 @@ impl Building {
+         if copies.is_empty() {
+             return Ok(());
+         }
++        self.flush_deferred_rendering();
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+@@ -1653,6 +1679,7 @@ impl Building {
+         if backs.is_empty() {
+             return Ok(());
+         }
++        self.flush_deferred_rendering();
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
+@@ -1963,14 +1990,15 @@ impl Drop for CbInner {
+         // A command buffer never committed gives back its recorder, its pair of timestamp
+         // queries, which no submission wrote, so they stay reset, its occlusion queries' pools,
+         // and its place in the queue; a committed one did so when it retired.
+-        if let Some(Building {
+-            device,
+-            gpu,
+-            stamps,
+-            presents,
+-            ..
+-        }) = state.building.take()
+-        {
++        if let Some(mut building) = state.building.take() {
++            building.flush_deferred_rendering();
++            let Building {
++                device,
++                gpu,
++                stamps,
++                presents,
++                ..
++            } = building;
+             // Its drawables stay acquired, for another present.
+             for (drawable, _) in &presents {
+                 drawable.unpresent();
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 430b61af0..a293ee3df 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -865,6 +865,8 @@ struct Atomics {
+     obs5_next_encoder_seq: AtomicU64,
+     obs5_next_submit_seq: AtomicU64,
+     obs5_pf_counts: [AtomicU64; 12],
++    /// OPT-PF Part A execution counters: [fused_pairs, deferred_parks, deferred_flushes, fused_chain_max, fused_saved_barriers].
++    obs5_pf_exec: [AtomicU64; 5],
+     obs5_turnip_pass_tag_fn: AtomicUsize,
+     obs5_turnip_submit_seq_fn: AtomicUsize,
+     obs5_rendering_interrupts: AtomicU64,
+@@ -1644,6 +1646,37 @@ impl Counters {
+         Some(out)
+     }
+ 
++    /// OPT-PF Part A execution snapshot (`[1, fused_pairs, deferred_parks, deferred_flushes,
++    /// fused_chain_max, fused_saved_barriers]`). Always populated regardless of `SHENG_PHASE1_OBS`.
++    pub fn phase1_pf_exec_snapshot(&self) -> [u64; 6] {
++        let e = &self.atomics.obs5_pf_exec;
++        [
++            1,
++            e[0].load(Relaxed),
++            e[1].load(Relaxed),
++            e[2].load(Relaxed),
++            e[3].load(Relaxed),
++            e[4].load(Relaxed),
++        ]
++    }
++
++    pub(crate) fn note_pf_fused_pair(&self, chain_len: u32, saved_barriers: u64) {
++        let e = &self.atomics.obs5_pf_exec;
++        e[0].fetch_add(1, Relaxed);
++        e[3].fetch_max(u64::from(chain_len), Relaxed);
++        if saved_barriers > 0 {
++            e[4].fetch_add(saved_barriers, Relaxed);
++        }
++    }
++
++    pub(crate) fn note_pf_deferred_park(&self) {
++        self.atomics.obs5_pf_exec[1].fetch_add(1, Relaxed);
++    }
++
++    pub(crate) fn note_pf_deferred_flush(&self) {
++        self.atomics.obs5_pf_exec[2].fetch_add(1, Relaxed);
++    }
++
+     pub(crate) fn next_cb_seq(&self) -> u64 {
+         self.atomics.obs5_next_cb_seq.fetch_add(1, Relaxed) + 1
+     }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index b29ed6dda..f042d4bc6 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -694,6 +694,20 @@ thread_local! {
+ }
+ 
+ impl Pass {
++    /// Placeholder empty pass used when moving a pass into `DeferredRendering` at encoder close.
++    pub(crate) fn empty_for_drop() -> Pass {
++        Pass {
++            colors: Vec::new(),
++            depth: None,
++            stencil: None,
++            area: [0, 0],
++            reach: [0, 0],
++            samples: vk::SampleCountFlags::empty(),
++            layers: 1,
++            resolving: false,
++        }
++    }
++
+     /// Every attachment's image once, colors first: the stencil attachment's only where there is
+     /// no depth attachment, whose image it otherwise is.
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 5db33dc7e..cfe25467c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -122,6 +122,359 @@ use metal2vulkan::metal::{
+ use metal2vulkan::pipeline::PrecisionNote;
+ use std::sync::Arc;
+ 
++/// OPT-PF Part A kill-switch: enabled ONLY when `METAL2VULKAN_PASS_FUSION=1` (default off).
++fn pass_fusion_allowed_value(val: Option<&std::ffi::OsStr>) -> bool {
++    val == Some(std::ffi::OsStr::new("1"))
++}
++
++fn pass_fusion_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        pass_fusion_allowed_value(std::env::var_os("METAL2VULKAN_PASS_FUSION").as_deref())
++    })
++}
++
++/// Exact attachment identity & action metadata used by OPT-PF Part A (`can_defer_pass_spec` /
++/// `can_fuse_pass_specs`). Shared directly between production runtime and unit tests.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct PfAttachmentSpec {
++    pub(crate) texture_id: u32,
++    pub(crate) image: vk::Image,
++    pub(crate) view: vk::ImageView,
++    pub(crate) level: u32,
++    pub(crate) layer: u32,
++    pub(crate) layers: u32,
++    pub(crate) format: vk::Format,
++    pub(crate) samples: vk::SampleCountFlags,
++    pub(crate) linear: bool,
++    pub(crate) home: vk::ImageLayout,
++    pub(crate) layout: vk::ImageLayout,
++    pub(crate) load: LoadAction,
++    pub(crate) store: StoreAction,
++    pub(crate) has_resolve: bool,
++    pub(crate) memoryless: bool,
++    pub(crate) over_copied: bool,
++    pub(crate) managed_over: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct PfPassSpec {
++    pub(crate) area: [u32; 2],
++    pub(crate) reach: [u32; 2],
++    pub(crate) layers: u32,
++    pub(crate) samples: vk::SampleCountFlags,
++    pub(crate) resolving: bool,
++    /// Slots 0..8 = color attachments, 8 = depth, 9 = stencil.
++    pub(crate) slots: [Option<PfAttachmentSpec>; 10],
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct PfEndConditions {
++    pub(crate) resolving: bool,
++    pub(crate) has_visibility: bool,
++    pub(crate) wrote: bool,
++    pub(crate) owed: bool,
++    pub(crate) moved: bool,
++    pub(crate) shadowed: bool,
++    pub(crate) declared_held: bool,
++    pub(crate) body_unsafe: bool,
++    pub(crate) has_aliased_target: bool,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct PfBeginConditions {
++    pub(crate) has_visibility: bool,
++    pub(crate) opens_command_buffer: bool,
++    pub(crate) has_aliased_target: bool,
++    pub(crate) has_over_conflict: bool,
++}
++
++fn pf_attachment_spec(target: &Target, store_override: Option<StoreAction>) -> PfAttachmentSpec {
++    let a = &target.attachment;
++    let d = target.texture.descriptor();
++    PfAttachmentSpec {
++        texture_id: target.texture.obs_texture_id(),
++        image: a.image,
++        view: a.view,
++        level: a.level,
++        layer: a.layer,
++        layers: a.layers,
++        format: a.format,
++        samples: a.samples,
++        linear: a.linear,
++        home: a.home,
++        layout: target.layout,
++        load: target.metal_load,
++        store: store_override.unwrap_or(target.metal_store),
++        has_resolve: target.resolve.is_some(),
++        memoryless: d.storage_mode == crate::StorageMode::Memoryless,
++        over_copied: target.texture.obs_is_over_copied(),
++        managed_over: target.texture.managed_over().is_some(),
++    }
++}
++
++fn pf_pass_spec(pass: &Pass, store_overrides: &[Option<StoreAction>; 10]) -> PfPassSpec {
++    let mut slots = [None; 10];
++    for (i, slot) in pass.colors.iter().enumerate() {
++        if i < 8 {
++            if let Some(t) = slot.as_ref() {
++                slots[i] = Some(pf_attachment_spec(t, store_overrides[i]));
++            }
++        }
++    }
++    if let Some(t) = pass.depth.as_ref() {
++        slots[8] = Some(pf_attachment_spec(t, store_overrides[8]));
++    }
++    if let Some(t) = pass.stencil.as_ref() {
++        slots[9] = Some(pf_attachment_spec(t, store_overrides[9]));
++    }
++    PfPassSpec {
++        area: pass.area,
++        reach: pass.reach,
++        layers: pass.layers,
++        samples: pass.samples,
++        resolving: pass.resolving,
++        slots,
++    }
++}
++
++/// Checks whether a finishing render encoder `E1` may park its open `vkCmdBeginRendering` on
++/// `Building` for safe fusion with a subsequent compatible render encoder `E2`.
++pub(crate) fn can_defer_pass_spec(
++    enabled: bool,
++    cond: &PfEndConditions,
++    spec: &PfPassSpec,
++) -> bool {
++    if !enabled
++        || cond.resolving
++        || spec.resolving
++        || cond.has_visibility
++        || cond.wrote
++        || cond.owed
++        || cond.moved
++        || cond.shadowed
++        || cond.declared_held
++        || cond.body_unsafe
++        || cond.has_aliased_target
++    {
++        return false;
++    }
++    let mut any_active = false;
++    for att in spec.slots.iter().flatten() {
++        any_active = true;
++        if att.store != StoreAction::Store
++            || att.has_resolve
++            || att.memoryless
++            || att.over_copied
++            || att.managed_over
++        {
++            return false;
++        }
++    }
++    any_active
++}
++
++/// Checks whether an incoming render encoder `E2` may fuse directly into `E1`'s parked open
++/// `vkCmdBeginRendering` (Part A: keeps `STORE_OP_STORE` on the shared Vulkan rendering scope).
++pub(crate) fn can_fuse_pass_specs(
++    enabled: bool,
++    prev: &PfPassSpec,
++    next: &PfPassSpec,
++    cond: &PfBeginConditions,
++) -> bool {
++    if !enabled
++        || cond.has_visibility
++        || cond.opens_command_buffer
++        || cond.has_aliased_target
++        || cond.has_over_conflict
++        || prev.resolving
++        || next.resolving
++    {
++        return false;
++    }
++    if prev.area != next.area
++        || prev.reach != next.reach
++        || prev.layers != next.layers
++        || prev.samples != next.samples
++    {
++        return false;
++    }
++    let mut any_active = false;
++    for (p, n) in prev.slots.iter().zip(&next.slots) {
++        match (p, n) {
++            (None, None) => {}
++            (Some(a), Some(b)) => {
++                any_active = true;
++                if a.texture_id != b.texture_id
++                    || a.image != b.image
++                    || a.view != b.view
++                    || a.level != b.level
++                    || a.layer != b.layer
++                    || a.layers != b.layers
++                    || a.format != b.format
++                    || a.samples != b.samples
++                    || a.linear != b.linear
++                    || a.home != b.home
++                    || a.layout != b.layout
++                {
++                    return false;
++                }
++                if a.store != StoreAction::Store || b.load != LoadAction::Load {
++                    return false;
++                }
++                if a.has_resolve
++                    || b.has_resolve
++                    || a.memoryless
++                    || b.memoryless
++                    || a.over_copied
++                    || b.over_copied
++                    || a.managed_over
++                    || b.managed_over
++                {
++                    return false;
++                }
++            }
++            _ => return false,
++        }
++    }
++    any_active
++}
++
++/// An open `vkCmdBeginRendering` parked by `RenderCommandEncoder::end()` when `OPT-PF` Part A
++/// deems it safe to fuse with a subsequent render encoder on the same `CommandBuffer`.
++pub(crate) struct DeferredRendering {
++    pub(crate) command: vk::CommandBuffer,
++    pub(crate) pass: Pass,
++    pub(crate) spec: PfPassSpec,
++    pub(crate) drew: bool,
++    pub(crate) pass_drew: bool,
++    pub(crate) fused_encoders: u32,
++    pub(crate) obs_encoder_seq: u64,
++    pub(crate) obs_resumed_pass_idx: u32,
++    pub(crate) obs_pass_flags: u32,
++    pub(crate) obs_pass_draws: u32,
++    pub(crate) obs_fusible: bool,
++}
++
++/// Flushes a parked `DeferredRendering` on `building`, executing the exact `cmd_end_rendering`
++/// and `back`-barrier / `owe_pass` tail that `RenderCommandEncoder::end()` deferred.
++pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: DeferredRendering) {
++    let core = Arc::clone(building.device.core());
++    let device = &core.device;
++    let later = [memory_barrier(Reach::Commands)];
++    let back: Vec<vk::ImageMemoryBarrier2> = (deferred.pass.targets())
++        .filter(|t| t.moves())
++        .map(|t| t.barrier(t.layout, t.attachment.home))
++        .collect();
++    if core.counters.phase1 {
++        let mut flags = deferred.obs_pass_flags;
++        if deferred.obs_pass_draws == 0 {
++            flags |= 0x20; // PASS_EMPTY
++        }
++        if deferred.obs_fusible {
++            flags |= 0x40; // FUSIBLE_WITH_PREV_ENCODER
++        }
++        let tag = crate::counters::Phase1CorrTag {
++            pid: core.counters.pid,
++            proc_role: core.counters.proc_role,
++            cb_seq: building.cb_seq,
++            encoder_seq: deferred.obs_encoder_seq,
++            resumed_pass_idx: deferred.obs_resumed_pass_idx,
++            m2v_flags: flags,
++            scene_id: building.obs5_scene_id,
++            frame_id: building.obs5_frame_id,
++        };
++        core.counters.call_turnip_pass_tag(Some(&tag));
++    }
++    // SAFETY: `deferred.command` is inside `deferred.pass`'s open dynamic rendering scope with no
++    // active visibility queries, resolves, or feedback-loop layout moves.
++    unsafe {
++        device.cmd_end_rendering(deferred.command);
++    }
++    if core.counters.phase1 {
++        core.counters.call_turnip_pass_tag(None);
++    }
++    if back.is_empty() {
++        building.owe_pass();
++    } else {
++        // SAFETY: `deferred.command` records outside any rendering; each moving target is in its
++        // pass rendering layout and transitions back to its home layout.
++        unsafe {
++            device.cmd_pipeline_barrier2(
++                deferred.command,
++                &vk::DependencyInfo::default()
++                    .memory_barriers(&later)
++                    .image_memory_barriers(&back),
++            );
++        }
++        building.count(Metric::Barriers);
++    }
++    core.counters.note_pf_deferred_flush();
++}
++
++/// Initial Metal dynamic-state snapshot for a brand-new `RenderCommandEncoder` (used identically
++/// for both freshly opened renderings and OPT-PF fused encoders so zero state leaks across E1->E2).
++#[derive(Clone)]
++struct EncoderInitialState {
++    tests: Tests,
++    viewports: [Viewport; MAX_VIEWPORTS],
++    viewport_count: usize,
++    scissors: [[[u32; 2]; 2]; MAX_VIEWPORTS],
++    scissor_count: usize,
++    cull_mode: CullMode,
++    winding: Winding,
++    stencil_reference: [u32; 2],
++    blend_color: [f32; 4],
++    alpha_test: u32,
++    line_width: f32,
++    raster: Raster,
++    depth_bias: [f32; 3],
++    biased: bool,
++    hidden: bool,
++    recorded: Option<Tests>,
++    dirty: u32,
++    topology: Option<(vk::PrimitiveTopology, bool)>,
++}
++
++impl EncoderInitialState {
++    fn for_area([width, height]: [u32; 2]) -> Self {
++        Self {
++            tests: Tests::of(&DepthStencilDescriptor::default()),
++            viewports: [Viewport {
++                origin_x: 0.0,
++                origin_y: 0.0,
++                width: f64::from(width),
++                height: f64::from(height),
++                znear: 0.0,
++                zfar: 1.0,
++            }; MAX_VIEWPORTS],
++            viewport_count: 1,
++            scissors: [[[0, width], [0, height]]; MAX_VIEWPORTS],
++            scissor_count: 1,
++            cull_mode: CullMode::None,
++            winding: Winding::Clockwise,
++            stencil_reference: [0; 2],
++            blend_color: [0.0; 4],
++            alpha_test: alpha_test_code(1.0),
++            line_width: 1.0,
++            raster: Raster::default(),
++            depth_bias: [0.0; 3],
++            biased: false,
++            hidden: false,
++            recorded: None,
++            dirty: ALL,
++            topology: None,
++        }
++    }
++}
++
++struct BeganRender {
++    pass: Pass,
++    command: vk::CommandBuffer,
++    visibility: Option<Visibility>,
++    fused_from: Option<DeferredRendering>,
++}
++
+ /// `MTLViewport`: an origin and size in pixels, and a depth range.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Viewport {
+@@ -757,6 +1110,12 @@ pub struct RenderCommandEncoder {
+     obs_read_attachment_alias: bool,
+     obs_triggered_shadow_or_over: bool,
+     obs_store_overrides: [Option<StoreAction>; 10],
++    /// Unconditional OPT-PF Part A body-safety flag (tracked even when `phase1 == false`).
++    pf_body_unsafe: bool,
++    /// Number of Metal render encoders fused into the currently open Vulkan rendering scope (>= 1).
++    pf_fused_encoders: u32,
++    /// Whether this encoder (or an earlier encoder in this open Vulkan scope) fused onto a predecessor.
++    pf_obs_fusible: bool,
+ }
+ 
+ impl CommandBuffer {
+@@ -783,12 +1142,47 @@ impl CommandBuffer {
+         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+         match begin(&mut building, &core, descriptor) {
+-            Ok((pass, command, visibility)) => {
+-                let [width, height] = pass.area;
+-                let obs_encoder_seq = if core.counters.phase1 {
+-                    core.counters.next_encoder_seq()
+-                } else {
+-                    0
++            Ok(BeganRender {
++                pass,
++                command,
++                visibility,
++                fused_from,
++            }) => {
++                let init = EncoderInitialState::for_area(pass.area);
++                let (
++                    drew,
++                    pass_drew,
++                    pf_fused_encoders,
++                    pf_obs_fusible,
++                    obs_encoder_seq,
++                    obs_resumed_pass_idx,
++                    obs_pass_flags,
++                    obs_pass_draws,
++                ) = match fused_from {
++                    Some(prev) => (
++                        prev.drew,
++                        prev.pass_drew,
++                        prev.fused_encoders.saturating_add(1),
++                        true,
++                        prev.obs_encoder_seq,
++                        prev.obs_resumed_pass_idx,
++                        prev.obs_pass_flags,
++                        prev.obs_pass_draws,
++                    ),
++                    None => (
++                        false,
++                        false,
++                        1,
++                        false,
++                        if core.counters.phase1 {
++                            core.counters.next_encoder_seq()
++                        } else {
++                            0
++                        },
++                        0,
++                        0,
++                        0,
++                    ),
+                 };
+                 let obs_used_visibility = visibility.is_some();
+                 Ok(RenderCommandEncoder {
+@@ -800,36 +1194,29 @@ impl CommandBuffer {
+                     pipeline: None,
+                     factors: None,
+                     renders_into: false,
+-                    tests: Tests::of(&DepthStencilDescriptor::default()),
+-                    viewports: [Viewport {
+-                        origin_x: 0.0,
+-                        origin_y: 0.0,
+-                        width: f64::from(width),
+-                        height: f64::from(height),
+-                        znear: 0.0,
+-                        zfar: 1.0,
+-                    }; MAX_VIEWPORTS],
+-                    viewport_count: 1,
+-                    scissors: [[[0, width], [0, height]]; MAX_VIEWPORTS],
+-                    scissor_count: 1,
+-                    cull_mode: CullMode::None,
+-                    winding: Winding::Clockwise,
+-                    stencil_reference: [0; 2],
+-                    blend_color: [0.0; 4],
+-                    alpha_test: alpha_test_code(1.0),
+-                    line_width: 1.0,
+-                    raster: Raster::default(),
+-                    depth_bias: [0.0; 3],
+-                    biased: false,
+-                    hidden: false,
+-                    recorded: None,
+-                    dirty: ALL,
+-                    topology: None,
++                    tests: init.tests,
++                    viewports: init.viewports,
++                    viewport_count: init.viewport_count,
++                    scissors: init.scissors,
++                    scissor_count: init.scissor_count,
++                    cull_mode: init.cull_mode,
++                    winding: init.winding,
++                    stencil_reference: init.stencil_reference,
++                    blend_color: init.blend_color,
++                    alpha_test: init.alpha_test,
++                    line_width: init.line_width,
++                    raster: init.raster,
++                    depth_bias: init.depth_bias,
++                    biased: init.biased,
++                    hidden: init.hidden,
++                    recorded: init.recorded,
++                    dirty: init.dirty,
++                    topology: init.topology,
+                     visibility,
+                     results: Results::default(),
+                     wrote: false,
+-                    drew: false,
+-                    pass_drew: false,
++                    drew,
++                    pass_drew,
+                     owed: false,
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
+@@ -841,9 +1228,9 @@ impl CommandBuffer {
+                     push_filled: false,
+                     obs_encoder_kinds: 0,
+                     obs_encoder_seq,
+-                    obs_resumed_pass_idx: 0,
+-                    obs_pass_flags: 0,
+-                    obs_pass_draws: 0,
++                    obs_resumed_pass_idx,
++                    obs_pass_flags,
++                    obs_pass_draws,
+                     obs_interrupt_count: 0,
+                     obs_used_depth_test_or_write: false,
+                     obs_used_visibility,
+@@ -851,10 +1238,14 @@ impl CommandBuffer {
+                     obs_read_attachment_alias: false,
+                     obs_triggered_shadow_or_over: false,
+                     obs_store_overrides: [None; 10],
++                    pf_body_unsafe: false,
++                    pf_fused_encoders,
++                    pf_obs_fusible,
+                     pass,
+                 })
+             }
+             Err(error) => {
++                building.flush_deferred_rendering();
+                 self.close_encoder(building);
+                 Err(error)
+             }
+@@ -869,7 +1260,7 @@ fn begin(
+     building: &mut Building,
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
+-) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>), Error> {
++) -> Result<BeganRender, Error> {
+     let pass = Pass::check(core, descriptor)?;
+     if descriptor
+         .visibility_result_buffer
+@@ -898,6 +1289,74 @@ fn begin(
+                 )
+             })
+     };
++    // OPT-PF Part A fast path: reuse E1's open `vkCmdBeginRendering` when strictly compatible.
++    if building.deferred_rendering.is_some() {
++        let pf_enabled = pass_fusion_enabled();
++        let next_spec = pf_pass_spec(&pass, &[None; 10]);
++        let can_fuse = {
++            let prev_spec = building
++                .deferred_rendering
++                .as_ref()
++                .expect("checked is_some")
++                .spec;
++            let has_aliased_target = building.aliased()
++                && pass
++                    .targets()
++                    .any(|t| TextureObject::object(&t.texture).placement().is_some());
++            let has_over_conflict = building.copies_over()
++                && building.overs_ahead()
++                && pass
++                    .targets()
++                    .any(|t| TextureObject::object(&t.texture).in_place_span().is_some());
++            let cond = PfBeginConditions {
++                has_visibility: descriptor.visibility_result_buffer.is_some(),
++                opens_command_buffer: building.opens_command_buffer(),
++                has_aliased_target,
++                has_over_conflict,
++            };
++            can_fuse_pass_specs(pf_enabled, &prev_spec, &next_spec, &cond)
++        };
++        if can_fuse {
++            let deferred = building
++                .deferred_rendering
++                .take()
++                .expect("checked is_some");
++            for t in pass.targets() {
++                building.keep_texture(&t.texture);
++                building.wrote_texture_managed(&t.texture);
++            }
++            if pass.targets().any(|t| t.texture.host_reads()) {
++                building.wrote_host();
++            }
++            building.overs_after(overs(), false);
++            // OBS-3: unconditionally record render-pass attachments on fused E2.
++            for t in pass.targets() {
++                let reads = matches!(t.metal_load, crate::LoadAction::Load);
++                let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
++                let access = match (reads, writes) {
++                    (true, true) => Access::ReadWrite,
++                    (true, false) => Access::Read,
++                    (false, true) => Access::Write,
++                    (false, false) => Access::Write,
++                };
++                building.record_manifest_texture(TextureObject::object(&t.texture), access);
++            }
++            let saved_barriers = if pass.targets().any(|t| t.moves()) { 2 } else { 1 };
++            core.counters.note_pf_fused_pair(
++                deferred.fused_encoders.saturating_add(1),
++                saved_barriers,
++            );
++            let command = deferred.command;
++            return Ok(BeganRender {
++                pass,
++                command,
++                visibility: None,
++                fused_from: Some(deferred),
++            });
++        }
++        // Not fusible: close E1's open rendering & restore layouts BEFORE E2 records anything.
++        building.flush_deferred_rendering();
++    }
+     for t in pass.targets() {
+         building.keep_texture(&t.texture);
+         building.wrote_texture_managed(&t.texture);
+@@ -984,7 +1443,12 @@ fn begin(
+     // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+     // texture until it retires; each attachment is in the layout the pass names.
+     unsafe { pass.begin(device, command, false) };
+-    Ok((pass, command, visibility))
++    Ok(BeganRender {
++        pass,
++        command,
++        visibility,
++        fused_from: None,
++    })
+ }
+ 
+ impl RenderCommandEncoder {
+@@ -1596,6 +2060,7 @@ impl RenderCommandEncoder {
+     ) -> Result<(), Error> {
+         if mode != VisibilityResultMode::Disabled {
+             self.obs_used_visibility = true;
++            self.pf_body_unsafe = true;
+         }
+         if mode == VisibilityResultMode::Disabled {
+             // SAFETY: the command buffer is inside the pass's rendering and keeps the query's pool
+@@ -2200,6 +2665,7 @@ impl RenderCommandEncoder {
+     /// Err: [`Refusal::OtherDevice`] for another device's fence.
+     pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+         fence.check(&self.core)?;
++        self.pf_body_unsafe = true;
+         self.building().fences().update(fence);
+         Ok(())
+     }
+@@ -2212,6 +2678,7 @@ impl RenderCommandEncoder {
+     /// Err: as [`update_fence`](Self::update_fence).
+     pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+         fence.check(&self.core)?;
++        self.pf_body_unsafe = true;
+         self.building().fences().wait(fence);
+         Ok(())
+     }
+@@ -2580,7 +3047,8 @@ impl RenderCommandEncoder {
+         }
+         let obs_declared = !draws.fetched.is_empty();
+         let obs_indirect = draws.reads_unbound || draws.writes_unbound;
+-        let (obs_writes_non_att, obs_aliases_target) = if self.core.counters.phase1 {
++        let track_pf_body = self.core.counters.phase1 || pass_fusion_enabled();
++        let (obs_writes_non_att, obs_aliases_target) = if track_pf_body {
+             let writes = draws.writes_unbound
+                 || self.declared.host_write
+                 || draws.buffers.iter().any(|&(_, _, a)| a.writes())
+@@ -3045,6 +3513,21 @@ impl RenderCommandEncoder {
+         if self.facts.levels {
+             building.count(Metric::LevelFieldCommands);
+         }
++        if !self.pf_body_unsafe {
++            let (dt, dw, _) = self.tests.depth();
++            if commands
++                || obs_indirect
++                || unslotted
++                || writes_memory
++                || obs_writes_non_att
++                || obs_aliases_target
++                || obs_reads_loop
++                || obs_reads_shadow
++                || (self.pass.depth.is_none() && (dt || dw))
++            {
++                self.pf_body_unsafe = true;
++            }
++        }
+         if self.core.counters.phase1 {
+             let unknown = commands || obs_indirect || unslotted;
+             let feedback = obs_reads_loop || obs_reads_shadow;
+@@ -3780,11 +4263,15 @@ impl RenderCommandEncoder {
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
++        self.pf_body_unsafe = true;
+         if core.counters.phase1 {
+             let mut flags = self.obs_pass_flags | 0x80; // ENDED_BY_INTERRUPT
+             if self.obs_pass_draws == 0 {
+                 flags |= 0x20; // PASS_EMPTY
+             }
++            if self.pf_obs_fusible {
++                flags |= 0x40; // FUSIBLE_WITH_PREV_ENCODER
++            }
+             let tag = crate::counters::Phase1CorrTag {
+                 pid: core.counters.pid,
+                 proc_role: core.counters.proc_role,
+@@ -3807,6 +4294,7 @@ impl RenderCommandEncoder {
+             self.obs_interrupt_count = self.obs_interrupt_count.saturating_add(1);
+             self.obs_pass_flags = 0;
+             self.obs_pass_draws = 0;
++            self.pf_obs_fusible = false;
+         }
+         let recorded = record(building, core);
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+@@ -3878,6 +4366,47 @@ impl RenderCommandEncoder {
+             }
+             building.prev_render = Some(summary);
+         }
++        obs_fusible |= self.pf_obs_fusible;
++        let pf_enabled = pass_fusion_enabled();
++        if pf_enabled {
++            let spec = pf_pass_spec(&self.pass, &self.obs_store_overrides);
++            let end_cond = PfEndConditions {
++                resolving: self.pass.resolving,
++                has_visibility: self.visibility.is_some()
++                    || !self.results.is_empty()
++                    || self.results.counting(),
++                wrote: self.wrote,
++                owed: self.owed,
++                moved: !self.moved.is_empty(),
++                shadowed: !self.shadowed.is_empty(),
++                declared_held: self.declared.held,
++                body_unsafe: self.pf_body_unsafe,
++                has_aliased_target: building.aliased()
++                    && self
++                        .pass
++                        .targets()
++                        .any(|t| TextureObject::object(&t.texture).placement().is_some()),
++            };
++            if can_defer_pass_spec(pf_enabled, &end_cond, &spec) {
++                let pass = std::mem::replace(&mut self.pass, Pass::empty_for_drop());
++                building.deferred_rendering = Some(DeferredRendering {
++                    command: self.command,
++                    pass,
++                    spec,
++                    drew: self.drew,
++                    pass_drew: self.pass_drew,
++                    fused_encoders: self.pf_fused_encoders,
++                    obs_encoder_seq: self.obs_encoder_seq,
++                    obs_resumed_pass_idx: self.obs_resumed_pass_idx,
++                    obs_pass_flags: self.obs_pass_flags,
++                    obs_pass_draws: self.obs_pass_draws,
++                    obs_fusible,
++                });
++                core.counters.note_pf_deferred_park();
++                self.command_buffer.close_encoder(building);
++                return;
++            }
++        }
+         let later = [memory_barrier(Reach::Commands)];
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         let moved = &self.moved;
+@@ -4333,3 +4862,408 @@ mod opt_fe_tests {
+         assert!(!RenderCommandEncoder::viewport_bits_eq(a, c));
+     }
+ }
++
++#[cfg(test)]
++mod opt_pf_tests {
++    use super::*;
++    use ash::vk::Handle as _;
++    use std::ffi::OsStr;
++
++    fn sample_att(
++        texture_id: u32,
++        load: LoadAction,
++        store: StoreAction,
++    ) -> PfAttachmentSpec {
++        PfAttachmentSpec {
++            texture_id,
++            image: vk::Image::from_raw(u64::from(texture_id) + 100),
++            view: vk::ImageView::from_raw(u64::from(texture_id) + 200),
++            level: 0,
++            layer: 0,
++            layers: 1,
++            format: vk::Format::B8G8R8A8_UNORM,
++            samples: vk::SampleCountFlags::TYPE_1,
++            linear: false,
++            home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            layout: vk::ImageLayout::ATTACHMENT_OPTIMAL,
++            load,
++            store,
++            has_resolve: false,
++            memoryless: false,
++            over_copied: false,
++            managed_over: false,
++        }
++    }
++
++    fn sample_pass(att0: Option<PfAttachmentSpec>) -> PfPassSpec {
++        let mut slots = [None; 10];
++        slots[0] = att0;
++        PfPassSpec {
++            area: [1024, 1024],
++            reach: [1024, 1024],
++            layers: 1,
++            samples: vk::SampleCountFlags::TYPE_1,
++            resolving: false,
++            slots,
++        }
++    }
++
++    /// Lightweight deterministic command-stream harness exercising the exact `can_defer_pass_spec`,
++    /// `can_fuse_pass_specs`, `EncoderInitialState`, and `Counters` execution accounting.
++    #[derive(Debug, PartialEq, Eq)]
++    enum VkOp {
++        BeginRendering { load: LoadAction },
++        Draw { encoder: u32, dirty: u32, drew_inherited: bool },
++        InterruptBarrierResume { encoder: u32 },
++        EndRendering,
++        Barrier,
++        NonRenderOp(&'static str),
++    }
++
++    struct SimStream {
++        enabled: bool,
++        counters: crate::counters::Counters,
++        deferred: Option<(PfPassSpec, bool, u32)>,
++        ops: Vec<VkOp>,
++    }
++
++    impl SimStream {
++        fn new(enabled: bool) -> Self {
++            Self {
++                enabled,
++                counters: crate::counters::Counters::new(),
++                deferred: None,
++                ops: Vec::new(),
++            }
++        }
++
++        fn flush(&mut self) {
++            if let Some((spec, _, _)) = self.deferred.take() {
++                self.ops.push(VkOp::EndRendering);
++                if spec.slots.iter().flatten().any(|a| a.layout != a.home) {
++                    self.ops.push(VkOp::Barrier);
++                }
++                self.counters.note_pf_deferred_flush();
++            }
++        }
++
++        fn non_render(&mut self, name: &'static str) {
++            self.flush();
++            self.ops.push(VkOp::NonRenderOp(name));
++        }
++
++        fn run_encoder(
++            &mut self,
++            id: u32,
++            spec: PfPassSpec,
++            begin_cond: PfBeginConditions,
++            end_cond: PfEndConditions,
++            draws: u32,
++            interrupt_mid_pass: bool,
++        ) {
++            let (fused, drew_before, chain_len) = if let Some((prev_spec, prev_drew, prev_chain)) =
++                self.deferred
++            {
++                if can_fuse_pass_specs(self.enabled, &prev_spec, &spec, &begin_cond) {
++                    self.deferred = None;
++                    let chain = prev_chain + 1;
++                    let saved_barriers = if spec.slots.iter().flatten().any(|a| a.layout != a.home)
++                    {
++                        2
++                    } else {
++                        1
++                    };
++                    self.counters.note_pf_fused_pair(chain, saved_barriers);
++                    (true, prev_drew, chain)
++                } else {
++                    self.flush();
++                    (false, false, 1)
++                }
++            } else {
++                (false, false, 1)
++            };
++
++            let init = EncoderInitialState::for_area(spec.area);
++            assert_eq!(init.dirty, ALL);
++            assert!(init.recorded.is_none());
++            assert!(init.topology.is_none());
++            assert_eq!(init.cull_mode, CullMode::None);
++            assert_eq!(init.winding, Winding::Clockwise);
++            assert_eq!(init.blend_color, [0.0; 4]);
++            assert_eq!(init.stencil_reference, [0; 2]);
++            assert_eq!(init.depth_bias, [0.0; 3]);
++            assert_eq!(init.viewport_count, 1);
++            assert_eq!(init.scissor_count, 1);
++            assert_eq!(init.scissors[0], [[0, spec.area[0]], [0, spec.area[1]]]);
++
++            if !fused {
++                if spec.slots.iter().flatten().any(|a| a.layout != a.home) {
++                    self.ops.push(VkOp::Barrier);
++                }
++                let load = spec.slots[0].map_or(LoadAction::DontCare, |a| a.load);
++                self.ops.push(VkOp::BeginRendering { load });
++            }
++
++            let mut drew = drew_before;
++            for d in 0..draws {
++                if interrupt_mid_pass && d == 1 {
++                    self.ops.push(VkOp::EndRendering);
++                    self.ops.push(VkOp::InterruptBarrierResume { encoder: id });
++                    self.ops.push(VkOp::BeginRendering { load: LoadAction::Load });
++                }
++                self.ops.push(VkOp::Draw {
++                    encoder: id,
++                    dirty: if d == 0 { init.dirty } else { 0 },
++                    drew_inherited: drew,
++                });
++                drew = true;
++            }
++
++            let mut final_end = end_cond;
++            if interrupt_mid_pass && draws > 1 {
++                final_end.body_unsafe = true;
++            }
++            if can_defer_pass_spec(self.enabled, &final_end, &spec) {
++                self.deferred = Some((spec, drew, chain_len));
++                self.counters.note_pf_deferred_park();
++            } else {
++                self.ops.push(VkOp::EndRendering);
++                if spec.slots.iter().flatten().any(|a| a.layout != a.home) {
++                    self.ops.push(VkOp::Barrier);
++                }
++            }
++        }
++
++        fn commit(&mut self) {
++            self.flush();
++        }
++    }
++
++    #[test]
++    fn pass_fusion_env_parsing_defaults_off() {
++        assert!(!pass_fusion_allowed_value(None));
++        assert!(!pass_fusion_allowed_value(Some(OsStr::new("0"))));
++        assert!(!pass_fusion_allowed_value(Some(OsStr::new(""))));
++        assert!(!pass_fusion_allowed_value(Some(OsStr::new("true"))));
++        assert!(pass_fusion_allowed_value(Some(OsStr::new("1"))));
++    }
++
++    #[test]
++    fn adjacent_fusible_pair_and_chain_share_single_rendering_scope() {
++        let e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++        let e3 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++
++        let mut sim = SimStream::new(true);
++        sim.run_encoder(1, e1, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(2, e2, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(3, e3, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.commit();
++
++        let begins = sim.ops.iter().filter(|op| matches!(op, VkOp::BeginRendering { .. })).count();
++        let ends = sim.ops.iter().filter(|op| matches!(op, VkOp::EndRendering)).count();
++        let barriers = sim.ops.iter().filter(|op| matches!(op, VkOp::Barrier)).count();
++        assert_eq!(begins, 1);
++        assert_eq!(ends, 1);
++        // Only the opening away barrier and closing back barrier remain (4 intermediate barriers eliminated).
++        assert_eq!(barriers, 2);
++        // Verify dynamic state isolation (dirty == ALL on E2/E3) and drew inheritance (true on E2/E3).
++        assert_eq!(
++            sim.ops.iter().filter(|op| matches!(op, VkOp::Draw { .. })).collect::<Vec<_>>(),
++            vec![
++                &VkOp::Draw { encoder: 1, dirty: ALL, drew_inherited: false },
++                &VkOp::Draw { encoder: 2, dirty: ALL, drew_inherited: true },
++                &VkOp::Draw { encoder: 3, dirty: ALL, drew_inherited: true },
++            ]
++        );
++        let snap = sim.counters.phase1_pf_exec_snapshot();
++        assert_eq!(snap, [1, 2, 3, 1, 3, 4]);
++    }
++
++    #[test]
++    fn e2_dontcare_store_fuses_with_e1_but_blocks_e3() {
++        let e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::DontCare)));
++        let e3 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++
++        let mut sim = SimStream::new(true);
++        sim.run_encoder(1, e1, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(2, e2, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(3, e3, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.commit();
++
++        let begins = sim.ops.iter().filter(|op| matches!(op, VkOp::BeginRendering { .. })).count();
++        let ends = sim.ops.iter().filter(|op| matches!(op, VkOp::EndRendering)).count();
++        assert_eq!(begins, 2);
++        assert_eq!(ends, 2);
++        let snap = sim.counters.phase1_pf_exec_snapshot();
++        assert_eq!(snap[1], 1); // only E1+E2 fused
++    }
++
++    #[test]
++    fn disabled_toggle_produces_zero_defers_and_fusions() {
++        let e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++
++        let mut sim = SimStream::new(false);
++        sim.run_encoder(1, e1, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(2, e2, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.commit();
++
++        let begins = sim.ops.iter().filter(|op| matches!(op, VkOp::BeginRendering { .. })).count();
++        let ends = sim.ops.iter().filter(|op| matches!(op, VkOp::EndRendering)).count();
++        assert_eq!(begins, 2);
++        assert_eq!(ends, 2);
++        assert_eq!(sim.counters.phase1_pf_exec_snapshot(), [1, 0, 0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn reject_conditions_prevent_defer_or_fusion() {
++        let base_e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let base_e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++        assert!(can_defer_pass_spec(true, &PfEndConditions::default(), &base_e1));
++        assert!(can_fuse_pass_specs(true, &base_e1, &base_e2, &PfBeginConditions::default()));
++
++        // E1 end-condition rejections
++        for cond in [
++            PfEndConditions { resolving: true, ..Default::default() },
++            PfEndConditions { has_visibility: true, ..Default::default() },
++            PfEndConditions { wrote: true, ..Default::default() },
++            PfEndConditions { owed: true, ..Default::default() },
++            PfEndConditions { moved: true, ..Default::default() },
++            PfEndConditions { shadowed: true, ..Default::default() },
++            PfEndConditions { declared_held: true, ..Default::default() },
++            PfEndConditions { body_unsafe: true, ..Default::default() },
++            PfEndConditions { has_aliased_target: true, ..Default::default() },
++        ] {
++            assert!(!can_defer_pass_spec(true, &cond, &base_e1), "should reject {cond:?}");
++        }
++
++        // E1 attachment rejections (DontCare, Unknown, resolve, memoryless, over_copied, managed_over, empty)
++        assert!(!can_defer_pass_spec(true, &PfEndConditions::default(), &sample_pass(None)));
++        assert!(!can_defer_pass_spec(
++            true,
++            &PfEndConditions::default(),
++            &sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::DontCare))),
++        ));
++        assert!(!can_defer_pass_spec(
++            true,
++            &PfEndConditions::default(),
++            &sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Unknown))),
++        ));
++        let mut memless = sample_att(1, LoadAction::Clear, StoreAction::Store);
++        memless.memoryless = true;
++        assert!(!can_defer_pass_spec(true, &PfEndConditions::default(), &sample_pass(Some(memless))));
++        let mut over = sample_att(1, LoadAction::Clear, StoreAction::Store);
++        over.over_copied = true;
++        assert!(!can_defer_pass_spec(true, &PfEndConditions::default(), &sample_pass(Some(over))));
++        let mut managed = sample_att(1, LoadAction::Clear, StoreAction::Store);
++        managed.managed_over = true;
++        assert!(!can_defer_pass_spec(true, &PfEndConditions::default(), &sample_pass(Some(managed))));
++
++        // E2 load/geometry/attachment/begin-condition rejections
++        assert!(!can_fuse_pass_specs(
++            true,
++            &base_e1,
++            &sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store))),
++            &PfBeginConditions::default(),
++        ));
++        assert!(!can_fuse_pass_specs(
++            true,
++            &base_e1,
++            &sample_pass(Some(sample_att(1, LoadAction::DontCare, StoreAction::Store))),
++            &PfBeginConditions::default(),
++        ));
++        assert!(!can_fuse_pass_specs(
++            true,
++            &base_e1,
++            &sample_pass(Some(sample_att(2, LoadAction::Load, StoreAction::Store))),
++            &PfBeginConditions::default(),
++        ));
++        let mut diff_level = sample_att(1, LoadAction::Load, StoreAction::Store);
++        diff_level.level = 1;
++        assert!(!can_fuse_pass_specs(true, &base_e1, &sample_pass(Some(diff_level)), &PfBeginConditions::default()));
++        let mut diff_slice = sample_att(1, LoadAction::Load, StoreAction::Store);
++        diff_slice.layer = 1;
++        assert!(!can_fuse_pass_specs(true, &base_e1, &sample_pass(Some(diff_slice)), &PfBeginConditions::default()));
++        let mut diff_area = base_e2;
++        diff_area.area = [512, 512];
++        assert!(!can_fuse_pass_specs(true, &base_e1, &diff_area, &PfBeginConditions::default()));
++        let mut diff_reach = base_e2;
++        diff_reach.reach = [1056, 1024];
++        assert!(!can_fuse_pass_specs(true, &base_e1, &diff_reach, &PfBeginConditions::default()));
++        let mut extra_depth = base_e2;
++        extra_depth.slots[8] = Some(sample_att(9, LoadAction::Load, StoreAction::Store));
++        assert!(!can_fuse_pass_specs(true, &base_e1, &extra_depth, &PfBeginConditions::default()));
++        for bcond in [
++            PfBeginConditions { has_visibility: true, ..Default::default() },
++            PfBeginConditions { opens_command_buffer: true, ..Default::default() },
++            PfBeginConditions { has_aliased_target: true, ..Default::default() },
++            PfBeginConditions { has_over_conflict: true, ..Default::default() },
++        ] {
++            assert!(!can_fuse_pass_specs(true, &base_e1, &base_e2, &bcond), "should reject {bcond:?}");
++        }
++    }
++
++    #[test]
++    fn non_render_ops_flush_deferred_rendering_before_recording() {
++        let e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++
++        for op in ["blit", "compute", "signal_event", "wait_event", "present_drawable"] {
++            let mut sim = SimStream::new(true);
++            sim.run_encoder(1, e1, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++            sim.non_render(op);
++            sim.run_encoder(2, e2, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++            sim.commit();
++
++            let non_render_pos = sim
++                .ops
++                .iter()
++                .position(|x| matches!(x, VkOp::NonRenderOp(_)))
++                .unwrap();
++            let first_end_pos = sim
++                .ops
++                .iter()
++                .position(|x| matches!(x, VkOp::EndRendering))
++                .unwrap();
++            assert!(first_end_pos < non_render_pos, "E1 must flush before {op}");
++            assert_eq!(sim.counters.phase1_pf_exec_snapshot()[1], 0);
++        }
++    }
++
++    #[test]
++    fn mid_e2_interrupt_preserves_e1_e2_via_store_and_blocks_e3() {
++        let e1 = sample_pass(Some(sample_att(1, LoadAction::Clear, StoreAction::Store)));
++        let e2 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++        let e3 = sample_pass(Some(sample_att(1, LoadAction::Load, StoreAction::Store)));
++
++        let mut sim = SimStream::new(true);
++        sim.run_encoder(1, e1, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.run_encoder(2, e2, PfBeginConditions::default(), PfEndConditions::default(), 2, true);
++        sim.run_encoder(3, e3, PfBeginConditions::default(), PfEndConditions::default(), 1, false);
++        sim.commit();
++
++        assert_eq!(
++            sim.ops,
++            vec![
++                VkOp::Barrier,
++                VkOp::BeginRendering { load: LoadAction::Clear },
++                VkOp::Draw { encoder: 1, dirty: ALL, drew_inherited: false },
++                VkOp::Draw { encoder: 2, dirty: ALL, drew_inherited: true },
++                VkOp::EndRendering,
++                VkOp::InterruptBarrierResume { encoder: 2 },
++                VkOp::BeginRendering { load: LoadAction::Load },
++                VkOp::Draw { encoder: 2, dirty: 0, drew_inherited: true },
++                VkOp::EndRendering,
++                VkOp::Barrier,
++                VkOp::Barrier,
++                VkOp::BeginRendering { load: LoadAction::Load },
++                VkOp::Draw { encoder: 3, dirty: ALL, drew_inherited: false },
++                VkOp::EndRendering,
++                VkOp::Barrier,
++            ]
++        );
++        assert_eq!(sim.counters.phase1_pf_exec_snapshot()[1], 1); // E1+E2 fused, E3 separate
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 1cf6a8994..6bbf08196 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5974,6 +5974,7 @@ method	metal2vulkan-runtime::Counters::metrics	pub fn metrics(&self) -> Metrics
+ method	metal2vulkan-runtime::Counters::over_copy_kinds	pub fn over_copy_kinds(&self, from: usize) -> Vec<OverCopyKind>
+ method	metal2vulkan-runtime::Counters::phase1_im_snapshot	pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]>
+ method	metal2vulkan-runtime::Counters::phase1_im_top16	pub fn phase1_im_top16(&self) -> Vec<[u64; 16]>
++method	metal2vulkan-runtime::Counters::phase1_pf_exec_snapshot	pub fn phase1_pf_exec_snapshot(&self) -> [u64; 6]
+ method	metal2vulkan-runtime::Counters::phase1_pf_snapshot	pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]>
+ method	metal2vulkan-runtime::Counters::phase1_runtime_extras	pub fn phase1_runtime_extras(&self) -> [u64; 2]
+ method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&self) -> Option<[u64; 63]>

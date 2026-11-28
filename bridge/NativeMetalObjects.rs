@@ -3814,6 +3814,27 @@ pub extern "C" fn nmb_device_phase1_pf_report(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_exec_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf_exec output".into());
+        }
+        let pf = get(device)?.0.counters().phase1_pf_exec_snapshot();
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
     device: *const NmbDevice,
     set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,

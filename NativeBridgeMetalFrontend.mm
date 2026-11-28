@@ -5942,6 +5942,28 @@ static void phase1WriteImJsonLocked(const uint64_t im[64],mode_t mode) {
  if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
   writeAtomicFile(path,buf,at,mode);
 }
+static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const uint64_t pfExec[6],mode_t mode) {
+ if(!gPhase1RootDir[0] || !gDevice) return;
+ using ull=unsigned long long;
+ const char *env=getenv("METAL2VULKAN_PASS_FUSION");
+ const unsigned enabled=(env && strcmp(env,"1")==0)?1u:0u;
+ char buf[1024]={};
+ int n=snprintf(buf,sizeof buf,
+  "{\"schema\":1,\"uptime_us\":%llu,\"pass_fusion_enabled\":%u,"
+  "\"fused_pairs\":%llu,\"deferred_parks\":%llu,\"deferred_flushes\":%llu,"
+  "\"fused_chain_max\":%llu,\"fused_saved_barriers\":%llu,"
+  "\"pf1\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}\n",
+  (ull)nowUs(),enabled,(ull)pfExec[1],(ull)pfExec[2],(ull)pfExec[3],(ull)pfExec[4],(ull)pfExec[5],
+  (ull)(havePf1?pf1[0]:0),(ull)(havePf1?pf1[1]:0),(ull)(havePf1?pf1[2]:0),(ull)(havePf1?pf1[3]:0),
+  (ull)(havePf1?pf1[4]:0),(ull)(havePf1?pf1[5]:0),(ull)(havePf1?pf1[6]:0),(ull)(havePf1?pf1[7]:0),
+  (ull)(havePf1?pf1[8]:0),(ull)(havePf1?pf1[9]:0),(ull)(havePf1?pf1[10]:0),(ull)(havePf1?pf1[11]:0));
+ if(n<=0) return;
+ size_t len=(size_t)n<sizeof buf?(size_t)n:(sizeof buf-1);
+ char path[PATH_MAX];
+ const char *fname=gPhase1IsObs5?"phase1.obs5.pf.json":"phase1.ws.pf.json";
+ if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
+  writeAtomicFile(path,buf,len,mode);
+}
 static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode, bool force) {
  if(!tag || !gPhase1RootDir[0] || gPhase1IsObs5) return;
  bool *doneFlag = nullptr;
@@ -6058,6 +6080,9 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
   }
   if(haveIm) phase1WriteImJsonLocked(imFull,fileMode);
+  { uint64_t pfExec[6]={}; uint32_t pfExecW=0;
+    if(nmb_device_phase1_pf_exec_report(gDevice,pfExec,6,&pfExecW) && pfExecW==6 && pfExec[0]==1)
+      phase1WritePfJsonLocked(pf1,havePf1,pfExec,fileMode); }
   if(!gPhase1IsObs5) {
    struct stat mst={};
    if(!gPhase1SnappedDrag && stat("/Users/Shared/unixnu-test/obs5/snap.drag",&mst)==0 && mst.st_mtimespec.tv_sec>=gPhase1StartSec)
