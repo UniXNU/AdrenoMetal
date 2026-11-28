@@ -378,6 +378,9 @@ static id deviceForPort(unsigned port) {
         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
         else unsetenv("METAL2VULKAN_FE_DEDUP");
+        // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
+        if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
+        else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {
