@@ -388,11 +388,19 @@ static id deviceForPort(unsigned port) {
         if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
         else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
         // tu-autotune=1..4: optional Turnip GMEM autotuner mode A/B override (default unset = bandwidth).
-        if (bootArgSet("tu-autotune=1")) setenv("TU_AUTOTUNE", "profiled", 1);
-        else if (bootArgSet("tu-autotune=2")) setenv("TU_AUTOTUNE", "profiled,tune_small", 1);
-        else if (bootArgSet("tu-autotune=3")) setenv("TU_AUTOTUNE", "bandwidth,big_gmem", 1);
-        else if (bootArgSet("tu-autotune=4")) setenv("TU_AUTOTUNE", "prefer_gmem", 1);
-        else unsetenv("TU_AUTOTUNE");
+        unsetenv("TU_AUTOTUNE_ALGO");
+        unsetenv("TU_AUTOTUNE_FLAGS");
+        if (bootArgSet("tu-autotune=1")) {
+            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
+        } else if (bootArgSet("tu-autotune=2")) {
+            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
+            setenv("TU_AUTOTUNE_FLAGS", "tune_small", 1);
+        } else if (bootArgSet("tu-autotune=3")) {
+            setenv("TU_AUTOTUNE_ALGO", "bandwidth", 1);
+            setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 1);
+        } else if (bootArgSet("tu-autotune=4")) {
+            setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 1);
+        }
         // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
         if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
         else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");
