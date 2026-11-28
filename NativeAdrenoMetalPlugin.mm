@@ -406,27 +406,27 @@ static id deviceForPort(unsigned port) {
         // m2v-surface-use-cmdbuf=0: revert render-server IOSurface use-count tracking to NBTexture lifetime (default 1 = in-flight command buffer lifetime, fixing C2 CAImageQueue deadlock).
         if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
         else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
-        // M6.2..M6.4 wired GPU memory reclamation kill-switches (all opt-in =0 by default for clean single-variable A/B).
-        if (bootArgSet("m2v-lazy-staging=1")) setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
-        else unsetenv("METAL2VULKAN_LAZY_STAGING");
-        if (bootArgSet("m2v-trim-reserves=1")) setenv("METAL2VULKAN_TRIM_RESERVES", "1", 1);
-        else unsetenv("METAL2VULKAN_TRIM_RESERVES");
+        // M6.2..M6.4 wired GPU memory reclamation (M5.0 promoted default ON; =0 kill-switches preserved).
+        if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
+        else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+        if (bootArgSet("m2v-trim-reserves=0")) unsetenv("METAL2VULKAN_TRIM_RESERVES");
+        else setenv("METAL2VULKAN_TRIM_RESERVES", "1", 1);
         char m6Val[32] = {};
         if (bootArgValue("m2v-reserve-idle-ms=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_IDLE_MS", m6Val, 1);
         else unsetenv("METAL2VULKAN_RESERVE_IDLE_MS");
         if (bootArgValue("m2v-reserve-low-water-mb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", m6Val, 1);
         else unsetenv("METAL2VULKAN_RESERVE_LOW_WATER_MB");
-        if (bootArgSet("tu-bo-cache-trim=1")) setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
-        else unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+        if (bootArgSet("tu-bo-cache-trim=0")) unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+        else setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
         if (bootArgValue("tu-bo-cache-max-bo-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", m6Val, 1);
         else unsetenv("TU_DARWIN_BO_CACHE_MAX_BO_MB");
         if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
         else unsetenv("TU_DARWIN_BO_CACHE_MAX_MB");
-        // tu-autotune=1..4: optional Turnip GMEM autotuner mode A/B override (default unset = bandwidth).
+        // tu-autotune=0..4: M5.0 promoted default ON = profiled (tu-autotune=1); =0 restores legacy bandwidth mode.
         unsetenv("TU_AUTOTUNE_ALGO");
         unsetenv("TU_AUTOTUNE_FLAGS");
-        if (bootArgSet("tu-autotune=1")) {
-            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
+        if (bootArgSet("tu-autotune=0")) {
+            // Explicit override back to default bandwidth autotuner.
         } else if (bootArgSet("tu-autotune=2")) {
             setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
             setenv("TU_AUTOTUNE_FLAGS", "tune_small", 1);
@@ -435,18 +435,20 @@ static id deviceForPort(unsigned port) {
             setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 1);
         } else if (bootArgSet("tu-autotune=4")) {
             setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 1);
+        } else {
+            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
         }
         // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
         if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
         else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");
-        // M4.7 opt-in: exact-height linear layout for explicit-modifier COLOR_ATTACHMENT images (default 0).
-        if (bootArgSet("tu-linear-exact-h-rt=1") || bootArgSet("tu-rt-h=1"))
-            setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
-        else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT");
-        // M4.7 A/B toggle: force inline encoding on caller thread (gEncodeThread=0, default 0).
-        if (bootArgSet("m2v-inline-encode=1") || bootArgSet("m2v-inline=1"))
-            setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
-        else unsetenv("METAL2VULKAN_INLINE_ENCODE");
+        // OPT-C-RT exact-height linear layout for explicit-modifier COLOR_ATTACHMENT images (M5.0 promoted default ON; =0 kill-switch).
+        if (bootArgSet("tu-linear-exact-h-rt=0") || bootArgSet("tu-rt-h=0"))
+            unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT");
+        else setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
+        // Inline encoding on caller thread (gEncodeThread=0; M5.0 promoted default ON; =0 kill-switch).
+        if (bootArgSet("m2v-inline-encode=0") || bootArgSet("m2v-inline=0"))
+            unsetenv("METAL2VULKAN_INLINE_ENCODE");
+        else setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
         // M4.7 kill-switches (all default ON = 1; =0 disables).
         if (bootArgSet("m2v-dontcare-store=0")) setenv("METAL2VULKAN_DONTCARE_STORE", "0", 1);
         else unsetenv("METAL2VULKAN_DONTCARE_STORE");
