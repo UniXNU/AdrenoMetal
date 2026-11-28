@@ -96,6 +96,7 @@ static void abortProbe(int signal, siginfo_t *si, void *context) {
  at = probeText(at, "native-metal abort probe: signal "); *at++ = char('0' + signal / 10); *at++ = char('0' + signal % 10);
  at = probeText(at, " address "); at = probeHex(at, (uint64_t)(uintptr_t)si->si_addr); *at++ = '\n';
  (void)!write(2, line, (size_t)(at - line)); at = line;
+#if defined(__aarch64__)
  const __darwin_arm_thread_state64 &ss = ((ucontext_t *)context)->uc_mcontext->__ss;
  for (int r = 0; r < 33; ++r) {
   const uint64_t value = r < 29 ? ss.__x[r] : r == 29 ? __darwin_arm_thread_state64_get_fp(ss) : r == 30 ? (uint64_t)(uintptr_t)__darwin_arm_thread_state64_get_lr_fptr(ss) : r == 31 ? __darwin_arm_thread_state64_get_sp(ss) : (uint64_t)(uintptr_t)__darwin_arm_thread_state64_get_pc_fptr(ss);
@@ -134,6 +135,9 @@ static void abortProbe(int signal, siginfo_t *si, void *context) {
   fp = f[0];
   if (!probeReadable(fp)) break;
  }
+#else
+ (void)context; (void)probeReadable; (void)gGuardAtLoad;
+#endif
  if (signal != SIGABRT) {   // the fault happens again, unhandled: the crash report as before
   struct sigaction fallback = {}; fallback.sa_handler = SIG_DFL; sigaction(signal, &fallback, nullptr);
  }
@@ -226,6 +230,94 @@ static std::mutex gPriorityLock;
 // Every diagnostic of this process (the frame trace, the sampler, Turnip's pass stamps and submission ring, the runtime's stage ring) runs only
 // with SHENG_DIAG set, which the plugin sets from the boot argument diag=1 before the device opens (NativeAdrenoMetalPlugin.mm).
 static bool diagOn() {static const bool on=getenv("SHENG_DIAG")!=nullptr;return on;}
+static bool cpuProfOn() {
+ static std::atomic<int> cached{-1};
+ int v=cached.load(std::memory_order_relaxed);
+ if(v<0) {
+  const char *env=getenv("METAL2VULKAN_CPU_PROF");
+  v=(env && strcmp(env,"1")==0)?1:0;
+  cached.store(v,std::memory_order_relaxed);
+ }
+ return v!=0;
+}
+static inline uint64_t cpuProfNowNs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
+static inline uint64_t cpuProfThreadCpuNs() {return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);}
+struct CpuProfFront {
+ bool active=false;
+ uint64_t callerStartNs=0,callerCpuStartNs=0,callerCommitNs=0,callerCpuCommitNs=0;
+ uint64_t noteFmtStartNs=0,flushStartNs=0,flushCallsStart=0,endEncFlushStart=0;
+ uint64_t objcOwnNs=0,objcOwnCalls=0,objcNoteFmtNs=0,objcMakeEncNs=0;
+ uint64_t objcFlushNs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesNs=0;
+ uint64_t encQueueWaitNs=0,encWallNs=0,encCpuNs=0,encBatches=0;
+};
+static thread_local uint64_t tCpuProfNoteFmtNs=0,tCpuProfFlushNs=0,tCpuProfFlushCalls=0,tCpuProfEndEncFlushes=0;
+// Single-writer counters updated strictly on gEncodeThread between consecutive CB submits.
+struct EncThreadProfState {
+ uint64_t queueWaitNs=0,wallNs=0,cpuNs=0,batches=0;
+ uint64_t curBatchWallStartNs=0,curBatchCpuStartNs=0;
+ uint64_t snapQueueWaitNs=0,snapWallNs=0,snapCpuNs=0,snapBatches=0;
+};
+static EncThreadProfState gEncProf;
+struct CpuProfTier {
+ uint64_t submits=0,passes=0,vkBegins=0,draws=0,vkSetCalls=0,vkBarriers=0;
+ uint64_t callerWallNs=0,callerCpuNs=0,objcOwnNs=0,objcOwnCalls=0,objcNoteFmtNs=0,objcMakeEncNs=0;
+ uint64_t objcFlushNs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesNs=0;
+ uint64_t encQueueWaitNs=0,encWallNs=0,encCpuNs=0,encBatches=0;
+ uint64_t m2vPassBeginNs=0,m2vStateDescNs=0,m2vBarrierPlanNs=0,m2vPassEndNs=0,m2vFinishNs=0,obs3RecordNs=0;
+ uint64_t tuBeginNs=0,tuBindSetNs=0,tuDrawNs=0,tuBarrierNs=0,tuEndNs=0,tuEndCbNs=0,tuQueueSubmitNs=0;
+ uint64_t m2vRecCpuNs=0,m2vSubCpuNs=0;
+};
+struct CpuProfSample {
+ uint64_t uptimeUs=0,submitSeq=0,passes=0,vkBegins=0,draws=0,vkSetCalls=0,vkBarriers=0;
+ uint64_t callerWallUs=0,callerCpuUs=0,objcOwnUs=0,objcOwnCalls=0,objcNoteFmtUs=0,objcMakeEncUs=0;
+ uint64_t objcFlushUs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesUs=0;
+ uint64_t encQueueWaitUs=0,encWallUs=0,encCpuUs=0,encBatches=0;
+ uint64_t m2vPassBeginUs=0,m2vStateDescUs=0,m2vBarrierPlanUs=0,m2vPassEndUs=0,m2vFinishUs=0,obs3RecordUs=0;
+ uint64_t tuBeginUs=0,tuBindSetUs=0,tuDrawUs=0,tuBarrierUs=0,tuEndUs=0,tuEndCbUs=0,tuQueueSubmitUs=0;
+ uint64_t m2vRecCpuUs=0,m2vSubCpuUs=0;
+};
+static constexpr size_t kCpuProfMaxSamples=128;
+static std::mutex gCpuProfLock;
+static CpuProfTier gCpuProfTiers[4]={};
+static CpuProfSample gCpuProfSamples[kCpuProfMaxSamples]={};
+static size_t gCpuProfSampleCount=0;
+static uint64_t gCpuProfLastSampleUs=0;
+static void cpuProfRecordCompleted(const CpuProfFront &f,const uint64_t m[24]) {
+ const uint64_t passes=m[0];
+ if(!passes && !m[2])return;
+ const unsigned tier=passes<=8?0:(passes<=50?1:(passes<=110?2:3));
+ const uint64_t cWall=(f.callerCommitNs>=f.callerStartNs)?(f.callerCommitNs-f.callerStartNs):0;
+ const uint64_t cCpu=(f.callerCpuCommitNs>=f.callerCpuStartNs)?(f.callerCpuCommitNs-f.callerCpuStartNs):0;
+ std::lock_guard<std::mutex> lock(gCpuProfLock);
+ CpuProfTier &t=gCpuProfTiers[tier];
+ t.submits+=1;t.passes+=passes;t.vkBegins+=m[1];t.draws+=m[2];t.vkSetCalls+=m[3];t.vkBarriers+=m[4];
+ t.callerWallNs+=cWall;t.callerCpuNs+=cCpu;t.objcOwnNs+=f.objcOwnNs;t.objcOwnCalls+=f.objcOwnCalls;
+ t.objcNoteFmtNs+=f.objcNoteFmtNs;t.objcMakeEncNs+=f.objcMakeEncNs;
+ t.objcFlushNs+=f.objcFlushNs;t.objcFlushCalls+=f.objcFlushCalls;t.objcEndEncFlushes+=f.objcEndEncFlushes;
+ t.flushSurfacesNs+=f.flushSurfacesNs;
+ t.encQueueWaitNs+=f.encQueueWaitNs;t.encWallNs+=f.encWallNs;t.encCpuNs+=f.encCpuNs;t.encBatches+=f.encBatches;
+ t.m2vPassBeginNs+=m[5];t.m2vStateDescNs+=m[6];t.m2vBarrierPlanNs+=m[7];t.m2vPassEndNs+=m[8];t.m2vFinishNs+=m[9];
+ t.tuBeginNs+=m[10];t.tuBindSetNs+=m[11];t.tuDrawNs+=m[12];t.tuBarrierNs+=m[13];t.tuEndNs+=m[14];
+ t.tuEndCbNs+=m[15];t.tuQueueSubmitNs+=m[16];
+ t.m2vRecCpuNs+=m[20];t.m2vSubCpuNs+=m[21];t.obs3RecordNs+=m[22];
+ // Time-spread heavy-frame samples (passes>=20) across the full boot so later Obs5Bench runs never overwrite desktop scenes.
+ const uint64_t upUs=m[19]?m[19]:(m[18]?m[18]:nowUs());
+ if(passes>=20 && gCpuProfSampleCount<kCpuProfMaxSamples &&
+    (gCpuProfSampleCount<8 || upUs>=gCpuProfLastSampleUs+1500000ull)) {
+  gCpuProfLastSampleUs=upUs;
+  CpuProfSample &s=gCpuProfSamples[gCpuProfSampleCount++];
+  s.uptimeUs=upUs;s.submitSeq=m[17];s.passes=passes;s.vkBegins=m[1];s.draws=m[2];s.vkSetCalls=m[3];s.vkBarriers=m[4];
+  s.callerWallUs=cWall/1000;s.callerCpuUs=cCpu/1000;s.objcOwnUs=f.objcOwnNs/1000;s.objcOwnCalls=f.objcOwnCalls;
+  s.objcNoteFmtUs=f.objcNoteFmtNs/1000;s.objcMakeEncUs=f.objcMakeEncNs/1000;
+  s.objcFlushUs=f.objcFlushNs/1000;s.objcFlushCalls=f.objcFlushCalls;s.objcEndEncFlushes=f.objcEndEncFlushes;
+  s.flushSurfacesUs=f.flushSurfacesNs/1000;
+  s.encQueueWaitUs=f.encQueueWaitNs/1000;s.encWallUs=f.encWallNs/1000;s.encCpuUs=f.encCpuNs/1000;s.encBatches=f.encBatches;
+  s.m2vPassBeginUs=m[5]/1000;s.m2vStateDescUs=m[6]/1000;s.m2vBarrierPlanUs=m[7]/1000;s.m2vPassEndUs=m[8]/1000;s.m2vFinishUs=m[9]/1000;
+  s.tuBeginUs=m[10]/1000;s.tuBindSetUs=m[11]/1000;s.tuDrawUs=m[12]/1000;s.tuBarrierUs=m[13]/1000;s.tuEndUs=m[14]/1000;
+  s.tuEndCbUs=m[15]/1000;s.tuQueueSubmitUs=m[16]/1000;
+  s.m2vRecCpuUs=m[20]/1000;s.m2vSubCpuUs=m[21]/1000;s.obs3RecordUs=m[22]/1000;
+ }
+}
 static uint32_t threadCpuUs() {
  thread_basic_info_data_t info;mach_msg_type_number_t count=THREAD_BASIC_INFO_COUNT;
  if(thread_info(pthread_mach_thread_np(pthread_self()),THREAD_BASIC_INFO,(thread_info_t)&info,&count)!=KERN_SUCCESS)return 0;
@@ -2380,7 +2472,7 @@ class EncodeBatch {
  std::vector<Chunk> chunks;
  size_t at=0;
 public:
- uint64_t serial=0,enqueuedUs=0;
+ uint64_t serial=0,enqueuedUs=0,enqueuedNs=0;
  size_t count=0;
  template<class F> void add(F &&work) {
   using Closure=std::decay_t<F>;
@@ -2451,8 +2543,24 @@ static EncodeThread &encodeThread() {
     lock.unlock();tEncodeBatchId=batch->serial;
     encodeAdoptReference();
     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
+    const bool prof=cpuProfOn();
+    const uint64_t wStart=prof?cpuProfNowNs():0;
+    const uint64_t cStart=prof?cpuProfThreadCpuNs():0;
+    if(prof) {
+     if(batch->enqueuedNs && wStart>=batch->enqueuedNs) gEncProf.queueWaitNs+=(wStart-batch->enqueuedNs);
+     gEncProf.curBatchWallStartNs=wStart;
+     gEncProf.curBatchCpuStartNs=cStart;
+    }
     const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
     @autoreleasepool {batch->run();}
+    if(prof) {
+     const uint64_t wEnd=cpuProfNowNs(),cEnd=cpuProfThreadCpuNs();
+     if(gEncProf.curBatchWallStartNs && wEnd>=gEncProf.curBatchWallStartNs) gEncProf.wallNs+=(wEnd-gEncProf.curBatchWallStartNs);
+     if(gEncProf.curBatchCpuStartNs && cEnd>=gEncProf.curBatchCpuStartNs) gEncProf.cpuNs+=(cEnd-gEncProf.curBatchCpuStartNs);
+     gEncProf.curBatchWallStartNs=0;
+     gEncProf.curBatchCpuStartNs=0;
+     gEncProf.batches+=1;
+    }
     batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
     lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();
    }
@@ -2466,15 +2574,22 @@ static EncodeThread &encodeThread() {
 static bool onEncodeQueue() {return tOnEncodeThread;}
 static void encodeFlush() {
  if(!tBatch || !tBatch->count)return;
+ const bool prof=cpuProfOn();
+ const uint64_t t0=prof?cpuProfNowNs():0;
  EncodeThread &t=encodeThread();
  uint64_t serial,queuedUs;uint32_t tasks,depth;
  {std::lock_guard<std::mutex> lock(t.lock);
   tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
+  tBatch->enqueuedNs=prof?cpuProfNowNs():0;
   tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
   t.batches.push_back(tBatch);tBatch=nullptr;
  }
  batchStage(serial,1,queuedUs,tasks,depth);
  t.work.notify_one();
+ if(prof) {
+  tCpuProfFlushNs+=(cpuProfNowNs()-t0);
+  tCpuProfFlushCalls+=1;
+ }
 }
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
 template<class F> static void encodeLaterRaw(F &&work) {
@@ -2547,9 +2662,14 @@ static std::mutex gPassFormatLock;
 static struct {uint64_t key,n;} gPassFormatRows[32];
 static unsigned gPassFormatCount;
 static void noteFormats(uint64_t key) {
- std::lock_guard<std::mutex> lock(gPassFormatLock);
- for(unsigned i=0;i<gPassFormatCount;i++)if(gPassFormatRows[i].key==key){gPassFormatRows[i].n++;return;}
- if(gPassFormatCount<32){gPassFormatRows[gPassFormatCount].key=key;gPassFormatRows[gPassFormatCount].n=1;gPassFormatCount++;}
+ const bool prof=cpuProfOn();
+ const uint64_t t0=prof?cpuProfNowNs():0;
+ {std::lock_guard<std::mutex> lock(gPassFormatLock);
+  for(unsigned i=0;i<gPassFormatCount;i++)if(gPassFormatRows[i].key==key){gPassFormatRows[i].n++;goto done;}
+  if(gPassFormatCount<32){gPassFormatRows[gPassFormatCount].key=key;gPassFormatRows[gPassFormatCount].n=1;gPassFormatCount++;}
+ }
+done:
+ if(prof) tCpuProfNoteFmtNs+=(cpuProfNowNs()-t0);
 }
 static const bool gDrawStats=access("/private/var/ngpu/debug/draw-stats",F_OK)==0;
 enum : uint32_t {kDSPipeline=1,kDSBuffer=2,kDSOffset=4,kDSBytes=8,kDSTexture=16,kDSSampler=32,kDSDepth=64,kDSViewport=128,kDSOther=256,kDSFirst=512};
@@ -2681,6 +2801,7 @@ static uint64_t encodeCommandOf(id object) {
          [self check:nmb_encoder_end(blit) what:"single-sample resolve end"];
          self->_resolveCopies.clear();
         });
+ if(cpuProfOn() && tBatch && tBatch->count) tCpuProfEndEncFlushes+=1;
  encodeFlush();
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
@@ -3522,6 +3643,7 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
 // Retain the surface's colour-space description and serialized-property hash with each sample.
 @implementation NBCommandBuffer {
  std::vector<IOSurfaceRef> _countedSurfaces;
+ CpuProfFront _cpuProf;
 }
 - (void)setLabel:(NSString *)label {
  [super setLabel:label];
@@ -3549,10 +3671,21 @@ static char kUserDictionaryKey;
 - (instancetype)init {
  if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if(self && cpuProfOn()) {
+  _cpuProf.active=true;
+  _cpuProf.callerStartNs=cpuProfNowNs();
+  _cpuProf.callerCpuStartNs=cpuProfThreadCpuNs();
+  _cpuProf.noteFmtStartNs=tCpuProfNoteFmtNs;
+  _cpuProf.flushStartNs=tCpuProfFlushNs;
+  _cpuProf.flushCallsStart=tCpuProfFlushCalls;
+  _cpuProf.endEncFlushStart=tCpuProfEndEncFlushes;
+ }
  return self;
 }
 - (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
 - (void)own:(id)resource {
+ const bool prof=_cpuProf.active;
+ const uint64_t t0=prof?cpuProfNowNs():0;
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
  if(_resourceOwners.count!=before) {
@@ -3566,6 +3699,10 @@ static char kUserDictionaryKey;
   }
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
   if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
+ }
+ if(prof) {
+  _cpuProf.objcOwnNs+=(cpuProfNowNs()-t0);
+  _cpuProf.objcOwnCalls+=1;
  }
 }
 // The resources go: the command buffer completed, was refused, or was released without a commit.
@@ -3773,7 +3910,9 @@ static char kUserDictionaryKey;
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  NmbCommandBuffer *handle=_handle;
+ const uint64_t mkT0=_cpuProf.active?cpuProfNowNs():0;
  id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ if(_cpuProf.active && mkT0) _cpuProf.objcMakeEncNs+=(cpuProfNowNs()-mkT0);
  if(made) {
   ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
   id<MTLTexture> t0=d.colorAttachments[0].texture;
@@ -3858,6 +3997,12 @@ static char kUserDictionaryKey;
         (unsigned long long)traceNumber,IOSurfaceGetID(gWallpaperFrozenOutput.surface));
   }
  }
+ if(_cpuProf.active && !self.failedLocally && _handle) {
+  uint64_t m2vProf[24]={};
+  if(nmb_command_buffer_cpu_prof(_handle,m2vProf) && m2vProf[23]) {
+   cpuProfRecordCompleted(_cpuProf,m2vProf);
+  }
+ }
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  frontStage(traceNumber,self.commitIndex,10);
@@ -3923,6 +4068,14 @@ static char kUserDictionaryKey;
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
  frontStage(traceNumber,self.commitIndex,2);
+ if(_cpuProf.active) {
+  _cpuProf.callerCommitNs=cpuProfNowNs();
+  _cpuProf.callerCpuCommitNs=cpuProfThreadCpuNs();
+  _cpuProf.objcNoteFmtNs=tCpuProfNoteFmtNs-_cpuProf.noteFmtStartNs;
+  _cpuProf.objcFlushNs=tCpuProfFlushNs-_cpuProf.flushStartNs;
+  _cpuProf.objcFlushCalls=tCpuProfFlushCalls-_cpuProf.flushCallsStart;
+  _cpuProf.objcEndEncFlushes=tCpuProfEndEncFlushes-_cpuProf.endEncFlushStart;
+ }
  ENCODE([self submit]);
  encodeFlush();
 }
@@ -3945,7 +4098,30 @@ static char kUserDictionaryKey;
   [self refuse:[@"native presentation: " stringByAppendingString:lastError()]];
  if(!self.encodeFailure) {
   frontStage(traceNumber,self.commitIndex,4);
+  const uint64_t fsT0=_cpuProf.active?cpuProfNowNs():0;
   const uint64_t flushed=flushSurfaces(_surfaces);
+  if(_cpuProf.active) {
+   _cpuProf.flushSurfacesNs+=(cpuProfNowNs()-fsT0);
+   if(onEncodeQueue()) {
+    const uint64_t wNow=cpuProfNowNs(),cNow=cpuProfThreadCpuNs();
+    if(gEncProf.curBatchWallStartNs && wNow>=gEncProf.curBatchWallStartNs) {
+     gEncProf.wallNs+=(wNow-gEncProf.curBatchWallStartNs);
+     gEncProf.curBatchWallStartNs=wNow;
+    }
+    if(gEncProf.curBatchCpuStartNs && cNow>=gEncProf.curBatchCpuStartNs) {
+     gEncProf.cpuNs+=(cNow-gEncProf.curBatchCpuStartNs);
+     gEncProf.curBatchCpuStartNs=cNow;
+    }
+    _cpuProf.encQueueWaitNs=gEncProf.queueWaitNs-gEncProf.snapQueueWaitNs;
+    _cpuProf.encWallNs=gEncProf.wallNs-gEncProf.snapWallNs;
+    _cpuProf.encCpuNs=gEncProf.cpuNs-gEncProf.snapCpuNs;
+    _cpuProf.encBatches=(gEncProf.batches-gEncProf.snapBatches)+1;
+    gEncProf.snapQueueWaitNs=gEncProf.queueWaitNs;
+    gEncProf.snapWallNs=gEncProf.wallNs;
+    gEncProf.snapCpuNs=gEncProf.cpuNs;
+    gEncProf.snapBatches=gEncProf.batches+1;
+   }
+  }
   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
@@ -5963,13 +6139,26 @@ static void phase1WriteImJsonLocked(const uint64_t im[64],mode_t mode) {
       i?",":"",(ull)r[0],(ull)r[1],(ull)r[2],(ull)r[3],(ull)r[4],(ull)r[5],(ull)r[6],(ull)r[7],
       (ull)r[8],(ull)r[9],(ull)r[10],(ull)r[11],(ull)r[12],(ull)r[13],(ull)r[14],(ull)r[15]);
  }
+ uint64_t ic3[32*18]={}; uint32_t nIc3=0;
+ if(nmb_device_phase1_ic3_detail(gDevice,ic3,32,&nIc3) && nIc3>0) {
+  app("%s","],\"ic3_detail\":[");
+  static const char *const kCauseNames[5]={"Pitch","RenderReach","Alignment","ImageMemory","Other"};
+  for(uint32_t i=0;i<nIc3;++i) {
+   const uint64_t *r=ic3+i*18;
+   const char *cn=r[0]<5?kCauseNames[r[0]]:"Other";
+   const char *rw=(r[13] && r[15])?"both":(r[13]?"up":(r[15]?"rb":"none"));
+   app("%s{\"cause\":\"%s\",\"w\":%llu,\"h\":%llu,\"off\":%llu,\"bpr\":%llu,\"pitch\":%llu,\"plen\":%llu,\"lay\":%llu,\"req\":%llu,\"fmt\":%llu,\"usg\":%llu,\"flg\":%llu,\"crt\":%llu,\"up_n\":%llu,\"up_b\":%llu,\"rb_n\":%llu,\"rb_b\":%llu,\"sm_n\":%llu,\"rw\":\"%s\"}",
+       i?",":"",cn,(ull)r[1],(ull)r[2],(ull)r[3],(ull)r[4],(ull)r[5],(ull)r[6],(ull)r[7],(ull)r[8],
+       (ull)r[9],(ull)r[10],(ull)r[11],(ull)r[12],(ull)r[13],(ull)r[14],(ull)r[15],(ull)r[16],(ull)r[17],rw);
+  }
+ }
  app("%s","]}\n");
  char path[PATH_MAX];
  const char *fname=gPhase1IsObs5?"phase1.obs5.im.json":"phase1.ws.im.json";
  if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
   writeAtomicFile(path,buf,at,mode);
 }
-static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const uint64_t pfExec[9],mode_t mode) {
+static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const uint64_t pfExec[10],mode_t mode) {
  if(!gPhase1RootDir[0] || !gDevice) return;
  using ull=unsigned long long;
  const char *env=getenv("METAL2VULKAN_PASS_FUSION");
@@ -5980,9 +6169,10 @@ static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const ui
   "\"fused_pairs\":%llu,\"deferred_parks\":%llu,\"deferred_flushes\":%llu,"
   "\"fused_chain_max\":%llu,\"fused_saved_barriers\":%llu,"
   "\"fb_inpass_enabled\":%llu,\"fb_inpass_barriers\":%llu,\"fb_lazy_begins_saved\":%llu,"
+  "\"fb_inpass_cross_pixel_fallbacks\":%llu,"
   "\"pf1\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}\n",
   (ull)nowUs(),enabled,(ull)pfExec[1],(ull)pfExec[2],(ull)pfExec[3],(ull)pfExec[4],(ull)pfExec[5],
-  (ull)pfExec[6],(ull)pfExec[7],(ull)pfExec[8],
+  (ull)pfExec[6],(ull)pfExec[7],(ull)pfExec[8],(ull)pfExec[9],
   (ull)(havePf1?pf1[0]:0),(ull)(havePf1?pf1[1]:0),(ull)(havePf1?pf1[2]:0),(ull)(havePf1?pf1[3]:0),
   (ull)(havePf1?pf1[4]:0),(ull)(havePf1?pf1[5]:0),(ull)(havePf1?pf1[6]:0),(ull)(havePf1?pf1[7]:0),
   (ull)(havePf1?pf1[8]:0),(ull)(havePf1?pf1[9]:0),(ull)(havePf1?pf1[10]:0),(ull)(havePf1?pf1[11]:0));
@@ -5992,6 +6182,71 @@ static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const ui
  const char *fname=gPhase1IsObs5?"phase1.obs5.pf.json":"phase1.ws.pf.json";
  if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
   writeAtomicFile(path,buf,len,mode);
+}
+static void phase1WriteCpuProfJsonLocked(mode_t mode) {
+ if(!gPhase1RootDir[0] || !cpuProfOn()) return;
+ using ull=unsigned long long;
+ CpuProfTier tiers[4];
+ CpuProfSample samples[kCpuProfMaxSamples];
+ size_t nSamples=0;
+ {
+  std::lock_guard<std::mutex> lock(gCpuProfLock);
+  memcpy(tiers,gCpuProfTiers,sizeof tiers);
+  nSamples=gCpuProfSampleCount;
+  if(nSamples) memcpy(samples,gCpuProfSamples,nSamples*sizeof(CpuProfSample));
+ }
+ static char buf[98304];
+ size_t at=0,cap=sizeof buf;
+ auto app=[&](const char *fmt,auto... args){
+  if(at+2>=cap)return;
+  int n=snprintf(buf+at,cap-at,fmt,args...);
+  if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
+ };
+ static const char *const kTierNames[4]={"p1_8","p9_50","p51_110","p111_plus"};
+ app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),gEncodeThread?1u:0u);
+ for(unsigned i=0;i<4;++i) {
+  const CpuProfTier &t=tiers[i];
+  app("%s{\"name\":\"%s\",\"sub\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"
+      "\"c_wall\":%llu,\"c_cpu\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
+      "\"flsh\":%llu,\"flsh_n\":%llu,\"end_flsh\":%llu,\"fsurf\":%llu,"
+      "\"eq_w\":%llu,\"e_wall\":%llu,\"e_cpu\":%llu,\"e_bat\":%llu,"
+      "\"m_beg\":%llu,\"m_st\":%llu,\"m_bar\":%llu,\"m_end\":%llu,\"m_fin\":%llu,\"obs3\":%llu,"
+      "\"tu_beg\":%llu,\"tu_bind\":%llu,\"tu_drw\":%llu,\"tu_bar\":%llu,\"tu_end\":%llu,\"tu_ecb\":%llu,\"tu_sub\":%llu,"
+      "\"r_cpu\":%llu,\"s_cpu\":%llu}",
+      i?",":"",kTierNames[i],(ull)t.submits,(ull)t.passes,(ull)t.vkBegins,(ull)t.draws,(ull)t.vkSetCalls,(ull)t.vkBarriers,
+      (ull)(t.callerWallNs/1000),(ull)(t.callerCpuNs/1000),(ull)(t.objcOwnNs/1000),(ull)t.objcOwnCalls,
+      (ull)(t.objcNoteFmtNs/1000),(ull)(t.objcMakeEncNs/1000),(ull)(t.objcFlushNs/1000),(ull)t.objcFlushCalls,
+      (ull)t.objcEndEncFlushes,(ull)(t.flushSurfacesNs/1000),
+      (ull)(t.encQueueWaitNs/1000),(ull)(t.encWallNs/1000),(ull)(t.encCpuNs/1000),(ull)t.encBatches,
+      (ull)(t.m2vPassBeginNs/1000),(ull)(t.m2vStateDescNs/1000),(ull)(t.m2vBarrierPlanNs/1000),
+      (ull)(t.m2vPassEndNs/1000),(ull)(t.m2vFinishNs/1000),(ull)(t.obs3RecordNs/1000),
+      (ull)(t.tuBeginNs/1000),(ull)(t.tuBindSetNs/1000),(ull)(t.tuDrawNs/1000),(ull)(t.tuBarrierNs/1000),
+      (ull)(t.tuEndNs/1000),(ull)(t.tuEndCbNs/1000),(ull)(t.tuQueueSubmitNs/1000),
+      (ull)(t.m2vRecCpuNs/1000),(ull)(t.m2vSubCpuNs/1000));
+ }
+ app("%s","],\"samples\":[");
+ for(size_t i=0;i<nSamples;++i) {
+  const CpuProfSample &x=samples[i];
+  app("%s{\"t\":%llu,\"seq\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"
+      "\"c_wall\":%llu,\"c_cpu\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
+      "\"flsh\":%llu,\"flsh_n\":%llu,\"end_flsh\":%llu,\"fsurf\":%llu,"
+      "\"eq_w\":%llu,\"e_wall\":%llu,\"e_cpu\":%llu,\"e_bat\":%llu,"
+      "\"m_beg\":%llu,\"m_st\":%llu,\"m_bar\":%llu,\"m_end\":%llu,\"m_fin\":%llu,\"obs3\":%llu,"
+      "\"tu_beg\":%llu,\"tu_bind\":%llu,\"tu_drw\":%llu,\"tu_bar\":%llu,\"tu_end\":%llu,\"tu_ecb\":%llu,\"tu_sub\":%llu,"
+      "\"r_cpu\":%llu,\"s_cpu\":%llu}",
+      i?",":"",(ull)x.uptimeUs,(ull)x.submitSeq,(ull)x.passes,(ull)x.vkBegins,(ull)x.draws,(ull)x.vkSetCalls,(ull)x.vkBarriers,
+      (ull)x.callerWallUs,(ull)x.callerCpuUs,(ull)x.objcOwnUs,(ull)x.objcOwnCalls,(ull)x.objcNoteFmtUs,(ull)x.objcMakeEncUs,
+      (ull)x.objcFlushUs,(ull)x.objcFlushCalls,(ull)x.objcEndEncFlushes,(ull)x.flushSurfacesUs,
+      (ull)x.encQueueWaitUs,(ull)x.encWallUs,(ull)x.encCpuUs,(ull)x.encBatches,
+      (ull)x.m2vPassBeginUs,(ull)x.m2vStateDescUs,(ull)x.m2vBarrierPlanUs,(ull)x.m2vPassEndUs,(ull)x.m2vFinishUs,(ull)x.obs3RecordUs,
+      (ull)x.tuBeginUs,(ull)x.tuBindSetUs,(ull)x.tuDrawUs,(ull)x.tuBarrierUs,(ull)x.tuEndUs,(ull)x.tuEndCbUs,(ull)x.tuQueueSubmitUs,
+      (ull)x.m2vRecCpuUs,(ull)x.m2vSubCpuUs);
+ }
+ app("%s","]}\n");
+ char path[PATH_MAX];
+ const char *fname=gPhase1IsObs5?"phase1.obs5.cpuprof.json":"phase1.ws.cpuprof.json";
+ if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
+  writeAtomicFile(path,buf,at,mode);
 }
 static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode, bool force) {
  if(!tag || !gPhase1RootDir[0] || gPhase1IsObs5) return;
@@ -6109,9 +6364,10 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
   }
   if(haveIm) phase1WriteImJsonLocked(imFull,fileMode);
-  { uint64_t pfExec[9]={}; uint32_t pfExecW=0;
-    if(nmb_device_phase1_pf_exec_report(gDevice,pfExec,9,&pfExecW) && pfExecW==9 && pfExec[0]==1)
+  { uint64_t pfExec[10]={}; uint32_t pfExecW=0;
+    if(nmb_device_phase1_pf_exec_report(gDevice,pfExec,10,&pfExecW) && pfExecW==10 && pfExec[0]==1)
       phase1WritePfJsonLocked(pf1,havePf1,pfExec,fileMode); }
+  phase1WriteCpuProfJsonLocked(fileMode);
   if(!gPhase1IsObs5) {
    struct stat mst={};
    if(!gPhase1SnappedDrag && stat("/Users/Shared/unixnu-test/obs5/snap.drag",&mst)==0 && mst.st_mtimespec.tv_sec>=gPhase1StartSec)

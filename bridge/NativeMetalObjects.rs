@@ -3902,6 +3902,45 @@ pub extern "C" fn nmb_device_phase1_im_top16(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_ic3_detail(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty ic3 detail output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_ic3_detail();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 18), 18); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_cpu_prof(
+    command_buffer: *const NmbCommandBuffer, out24: *mut u64,
+) -> bool {
+    guard(false, || {
+        if out24.is_null() {
+            return Err("null cpu_prof output".into());
+        }
+        let Some(words) = get(command_buffer)?.0.cpu_prof_snapshot() else {
+            return Ok(false);
+        };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out24, 24); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_set_obs5_context(
     buffer: *const NmbCommandBuffer, scene_id: u32, frame_id: u32,
 ) {
