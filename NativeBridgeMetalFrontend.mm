@@ -2839,11 +2839,13 @@ static uint64_t encodeCommandOf(id object) {
 
 static inline bool feDedupEnabled() {
  static int cached=-1;
- if(cached<0) {
+ int val=__atomic_load_n(&cached,__ATOMIC_RELAXED);
+ if(val<0) {
   const char *v=getenv("METAL2VULKAN_FE_DEDUP");
-  cached=(v && strcmp(v,"0")==0)?0:1;
+  val=(v && strcmp(v,"0")==0)?0:1;
+  __atomic_store_n(&cached,val,__ATOMIC_RELAXED);
  }
- return cached!=0;
+ return val!=0;
 }
 
 @interface NBRenderEncoder : NBEncoder {
