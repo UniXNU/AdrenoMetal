@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
 #include <signal.h>
@@ -935,13 +936,36 @@ static NSString *lastError() {return [NSString stringWithUTF8String:nmb_last_err
 static std::mutex gJournalLock;
 static std::string gJournalPath;
 static uint64_t gJournalBegan;
+static bool gPhase1Sh=false;
+static std::atomic<uint64_t> gImPageSize{0},gImSurfaceCount{0},gImSurfaceAllocMin{UINT64_MAX},gImSurfaceAllocMax{0},gImSurfaceUnalignedH{0};
 static void journal(const std::string &line) {
  if(gJournalPath.empty())return;
  std::lock_guard<std::mutex> lock(gJournalLock);
  if(FILE *f=fopen(gJournalPath.c_str(),"a")){fwrite(line.data(),1,line.size(),f);fputc('\n',f);fclose(f);}
- // A test boot ends in a reset: every 32 lines the file is synced to disk.
+ // A test boot ends in a reset: every 16 lines the file is synced to disk.
  static uint32_t lines=0;
- if(++lines%32==0){const int fd=open(gJournalPath.c_str(),O_RDONLY);if(fd>=0){fsync(fd);close(fd);}}
+ if(++lines%16==0){const int fd=open(gJournalPath.c_str(),O_RDONLY);if(fd>=0){fsync(fd);close(fd);}}
+}
+static void journalFlush() {
+ if(gJournalPath.empty())return;
+ std::lock_guard<std::mutex> lock(gJournalLock);
+ const int fd=open(gJournalPath.c_str(),O_RDONLY);
+ if(fd>=0){fsync(fd);close(fd);}
+}
+static void scanCacheDirPreOpen(const char *dir,uint64_t *outFiles,uint64_t *outBytes) {
+ *outFiles=0;*outBytes=0;
+ if(!dir || !*dir)return;
+ DIR *dp=opendir(dir);
+ if(!dp)return;
+ struct dirent *ent=nullptr;
+ while((ent=readdir(dp))!=nullptr) {
+  if(ent->d_name[0]=='.' && (!ent->d_name[1] || (ent->d_name[1]=='.' && !ent->d_name[2])))continue;
+  char full[PATH_MAX];
+  if(snprintf(full,sizeof full,"%s/%s",dir,ent->d_name)>=(int)sizeof full)continue;
+  struct stat st={};
+  if(stat(full,&st)==0 && S_ISREG(st.st_mode)){(*outFiles)++;(*outBytes)+=(uint64_t)st.st_size;}
+ }
+ closedir(dp);
 }
 
 // A selector this file lacks (iPadOS 27's QuartzCore sends setResponsibleTaskIDs:count: to every command buffer, which 17 never did): answered
@@ -4121,6 +4145,22 @@ static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,
  for(char &c:line)if(c=='\n')c=' ';
  journal(line);
 }
+static void journalComputePipeline(NBFunction *fn,NSString *label,uint64_t began,const char *refused,const std::string &cost) {
+ if(gJournalPath.empty())return;
+ const uint64_t ended=nowUs();uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+ char head[256];
+ snprintf(head,sizeof head,"C t=%llu tid=%llu main=%d us=%llu ok=%d",
+     (unsigned long long)((began-gJournalBegan)/1000),(unsigned long long)tid,pthread_main_np(),
+     (unsigned long long)(ended-began),refused?0:1);
+ std::string line=head;
+ line+=cost;
+ line+=" label=";line+=(label && label.length)?label.UTF8String:"-";
+ line+=" | k ";line+=(fn && fn.name.length)?fn.name.UTF8String:"-";line+=" ";line+=fn?fn.constantsText:"";
+ if(refused){line+=" | refused ";line+=refused;}
+ line+=" | ";line+=quartzCoreCallers();
+ for(char &c:line)if(c=='\n')c=' ';
+ journal(line);
+}
 // A render pipeline descriptor in the bridge's form; false, with the error, for a function of another device.
 // A render descriptor with the storage its linked-function arrays point into (it outlives every call that reads the descriptor).
 struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};
@@ -4868,6 +4908,15 @@ static void fillBaseLimits(id device);
  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
  if(planes)gSurfacePlanar++;
  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+ if(gPhase1) {
+  gImPageSize.store((uint64_t)page,std::memory_order_relaxed);
+  gImSurfaceCount.fetch_add(1,std::memory_order_relaxed);
+  if(d.height%4!=0)gImSurfaceUnalignedH.fetch_add(1,std::memory_order_relaxed);
+  uint64_t curMin=gImSurfaceAllocMin.load(std::memory_order_relaxed);
+  while((uint64_t)allocation<curMin && !gImSurfaceAllocMin.compare_exchange_weak(curMin,(uint64_t)allocation,std::memory_order_relaxed)){}
+  uint64_t curMax=gImSurfaceAllocMax.load(std::memory_order_relaxed);
+  while((uint64_t)allocation>curMax && !gImSurfaceAllocMax.compare_exchange_weak(curMax,(uint64_t)allocation,std::memory_order_relaxed)){}
+ }
  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)){refuseSurface(2,surface,d,plane,(uintptr_t)base,0);return nil;}
  uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):(uintptr_t)base;
  size_t row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
@@ -5017,13 +5066,27 @@ static void reportUnreadableLibrary(NSString *path) {
  if(reflection)*reflection=nil;
  if(![(id)function isKindOfClass:[NBFunction class]] || ![(NBFunction *)function handle]){if(error)*error=nbError(@"foreign function");return nil;}
  const NmbPipelineOptions creation={(uint64_t)options,nullptr,0};
- const uint64_t pipelineBegan=nowUs();
+ const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+ uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && nmb_device_runtime_metrics(gDevice,cacheBefore);
  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);
  NBFunction *built=(NBFunction *)function;
  if(!handle)if(NBFunction *rebuilt=zeroRestFunction((NBFunction *)function)) {
   handle=nmb_compute_pipeline_new_with_options(gDevice,rebuilt.handle,&creation);if(handle)built=rebuilt;
  }
  gTimePipeline.add(pipelineBegan);
+ if(!gJournalPath.empty()) {
+  std::string cost=NBCost::now().since(costBegan);
+  if(handle && haveCacheBefore) {
+   uint64_t after[32]={};
+   if(nmb_device_runtime_metrics(gDevice,after)) {
+    char text[128];snprintf(text,sizeof text," cache loaded=%llu translated=%llu written-bytes=%llu",
+     (unsigned long long)(after[13]-cacheBefore[13]),(unsigned long long)(after[12]-cacheBefore[12]),
+     (unsigned long long)(after[14]-cacheBefore[14]));
+    cost+=text;
+   }
+  }
+  journalComputePipeline(built,nil,pipelineBegan,handle?nullptr:nmb_last_error(),cost);
+ }
  if(!handle) {
   NBFunction *f=(NBFunction *)function;
   noteProblem([NSString stringWithFormat:@"compute %@ k=%s: %@",f.name,f.constantsText.c_str(),lastError()]);
@@ -5043,14 +5106,29 @@ static void reportUnreadableLibrary(NSString *path) {
  std::vector<NmbBinaryArchive *> archives;
  if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
- const uint64_t pipelineBegan=nowUs();
+ const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+ uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && nmb_device_runtime_metrics(gDevice,cacheBefore);
  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
+ NBFunction *built=(NBFunction *)d.computeFunction;
  // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
  if(!handle) {
   NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);
-  if(rebuilt){p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);}
+  if(rebuilt){p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);if(handle)built=rebuilt;}
  }
  gTimePipeline.add(pipelineBegan);
+ if(!gJournalPath.empty()) {
+  std::string cost=NBCost::now().since(costBegan);
+  if(handle && haveCacheBefore) {
+   uint64_t after[32]={};
+   if(nmb_device_runtime_metrics(gDevice,after)) {
+    char text[128];snprintf(text,sizeof text," cache loaded=%llu translated=%llu written-bytes=%llu",
+     (unsigned long long)(after[13]-cacheBefore[13]),(unsigned long long)(after[12]-cacheBefore[12]),
+     (unsigned long long)(after[14]-cacheBefore[14]));
+    cost+=text;
+   }
+  }
+  journalComputePipeline(built,d.label,pipelineBegan,handle?nullptr:nmb_last_error(),cost);
+ }
  if(!handle) {
   NBFunction *f=(NBFunction *)d.computeFunction;
   noteProblem([NSString stringWithFormat:@"compute %@ k=%s: %@",f.name,f.constantsText.c_str(),lastError()]);
@@ -5093,7 +5171,7 @@ static void reportUnreadableLibrary(NSString *path) {
  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
- uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && diagOn() && nmb_device_runtime_metrics(gDevice,cacheBefore);
+ uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && (diagOn() || gPhase1Sh) && nmb_device_runtime_metrics(gDevice,cacheBefore);
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
  // With diagnostics on: which Metal functions the program Turnip just built for this pipeline belongs to (tu_darwin_last_program gives
  // the vertex and fragment shader hashes of the last program this thread built; the pass records of the frame trace name a pass's
@@ -5449,6 +5527,10 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  if(gDeviceObject)return gDeviceObject;
  const char *phase1=getenv("SHENG_PHASE1_OBS");
  gPhase1=phase1 && !strcmp(phase1,"1");
+ const char *phase1ShEnv=getenv("SHENG_PHASE1_SH");
+ gPhase1Sh=gPhase1 && phase1ShEnv && !strcmp(phase1ShEnv,"1");
+ uint64_t preCacheFiles=0,preCacheBytes=0,preCacheUptimeUs=nowUs();
+ if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
  gMissing=missing;gInFlight=[NSMutableSet set];
  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
  const bool renderStderr=diagOn() && nativeIsRenderServer();
@@ -5468,11 +5550,15 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   nmb_gpu_diagnostic_hook(frameRuntime);
  }
  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
- if(gPhase1 && loader) {
+ if(loader) {
   if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
-   auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
-   auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
-   if(setTag || setSubmit) nmb_device_set_phase1_turnip_hooks(gDevice,setTag,setSubmit);
+   auto supportsManifest=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_submit_manifest");
+   if(supportsManifest && supportsManifest()!=0) nmb_device_set_darwin_submit_manifest(gDevice,true);
+   if(gPhase1) {
+    auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
+    auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
+    if(setTag || setSubmit) nmb_device_set_phase1_turnip_hooks(gDevice,setTag,setSubmit);
+   }
    dlclose(h);
   }
  }
@@ -5487,7 +5573,29 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal cache: %{public}s uid %d system %{public}s %{public}s",cache?cache:"none",(int)getuid(),
    kStates[gSystemCacheState],gSystemCacheText.c_str());
  }
- if(cache && logGpuOn()) {
+ if(gPhase1Sh) {
+  const char *outEnv=getenv("SHENG_PHASE1_OUT");
+  if(nativeIsRenderServer()) {
+   std::string directory=cache?cache:"/private/var/tmp/NativeAdrenoMetal.trace";
+   if((mkdir("/private/var/tmp/NativeAdrenoMetal.trace",0755)==0 || errno==EEXIST) &&
+      access("/private/var/tmp/NativeAdrenoMetal.trace",W_OK)==0) directory="/private/var/tmp/NativeAdrenoMetal.trace";
+   gJournalPath=directory+"/pipelines-ws.log";
+   unlink(gJournalPath.c_str());
+  } else if(outEnv && *outEnv) {
+   mkdir(outEnv,0755);
+   gJournalPath=std::string(outEnv)+"/pipelines-obs5.log";
+   unlink(gJournalPath.c_str());
+  }
+  if(!gJournalPath.empty()) {
+   gJournalBegan=nowUs();
+   char hdr[256];
+   snprintf(hdr,sizeof hdr,"H cache_dir_pre_files=%llu cache_dir_pre_bytes=%llu uptime_us=%llu pid=%d",
+            (unsigned long long)preCacheFiles,(unsigned long long)preCacheBytes,
+            (unsigned long long)preCacheUptimeUs,(int)getpid());
+   journal(hdr);
+   journalFlush();
+  }
+ } else if(cache && logGpuOn()) {
   // The render server's journal lies beside its frame trace where that directory exists (macOS: the test run reads it back from there).
   std::string directory=cache;
   if(nativeIsRenderServer() && (mkdir("/private/var/tmp/NativeAdrenoMetal.trace",0755)==0 || errno==EEXIST) &&
@@ -5748,13 +5856,45 @@ static void writeAtomicFile(const char *path,const void *data,size_t bytes,mode_
  if(done==bytes) rename(tmp,path);
  else unlink(tmp);
 }
-static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode) {
+static time_t gPhase1StartSec=0;
+static char gPhase1ImJsonBuf[65536];
+static void phase1WriteImJsonLocked(const uint64_t im[64],mode_t mode) {
+ if(!gPhase1RootDir[0] || !gDevice) return;
+ uint64_t top[16*16]={};uint32_t nTop=0;
+ (void)nmb_device_phase1_im_top16(gDevice,top,16,&nTop);
+ using ull=unsigned long long;
+ char *buf=gPhase1ImJsonBuf;const size_t cap=sizeof gPhase1ImJsonBuf;size_t at=0;
+ auto app=[&](const char *fmt,auto... args){
+  if(at+2>=cap)return;
+  int n=snprintf(buf+at,cap-at,fmt,args...);
+  if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
+ };
+ const uint64_t amin=gImSurfaceAllocMin.load(std::memory_order_relaxed);
+ app("{\"schema\":1,\"uptime_us\":%llu,\"im0\":{\"page_size\":%llu,\"surfaces\":%llu,\"unaligned_h\":%llu,\"alloc_min\":%llu,\"alloc_max\":%llu},\"im1\":[",
+     (ull)nowUs(),(ull)gImPageSize.load(std::memory_order_relaxed),(ull)gImSurfaceCount.load(std::memory_order_relaxed),
+     (ull)gImSurfaceUnalignedH.load(std::memory_order_relaxed),(ull)(amin==UINT64_MAX?0:amin),
+     (ull)gImSurfaceAllocMax.load(std::memory_order_relaxed));
+ for(unsigned i=0;i<64;++i) app(i?",%llu":"%llu",(ull)im[i]);
+ app("%s","],\"top16\":[");
+ for(uint32_t i=0;i<nTop;++i) {
+  const uint64_t *r=top+i*16;
+  app("%s{\"w\":%llu,\"h\":%llu,\"bpr\":%llu,\"at\":%llu,\"blk\":%llu,\"lay\":%llu,\"req\":%llu,\"aln\":%llu,\"fmt\":%llu,\"usg\":%llu,\"flg\":%llu,\"crt\":%llu,\"up_n\":%llu,\"up_b\":%llu,\"rb_n\":%llu,\"rb_b\":%llu}",
+      i?",":"",(ull)r[0],(ull)r[1],(ull)r[2],(ull)r[3],(ull)r[4],(ull)r[5],(ull)r[6],(ull)r[7],
+      (ull)r[8],(ull)r[9],(ull)r[10],(ull)r[11],(ull)r[12],(ull)r[13],(ull)r[14],(ull)r[15]);
+ }
+ app("%s","]}\n");
+ char path[PATH_MAX];
+ const char *fname=gPhase1IsObs5?"phase1.obs5.im.json":"phase1.ws.im.json";
+ if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
+  writeAtomicFile(path,buf,at,mode);
+}
+static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode, bool force) {
  if(!tag || !gPhase1RootDir[0] || gPhase1IsObs5) return;
  bool *doneFlag = nullptr;
  if(!strcmp(tag,"drag")) doneFlag=&gPhase1SnappedDrag;
  else if(!strcmp(tag,"cc")) doneFlag=&gPhase1SnappedCc;
  else return;
- if(*doneFlag) return;
+ if(!force && *doneFlag) return;
  phase1ResolveTurnipLocked();
  if(!gPhase1SnapshotCorr) return;
  uint64_t totalW=0, dropped=0;
@@ -5764,14 +5904,14 @@ static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode) {
  if(snprintf(snapPath,sizeof snapPath,"%s/phase1.ws.corr.%s.bin",gPhase1RootDir,tag)>=(int)sizeof snapPath) return;
  writeAtomicFile(snapPath,gPhase1CorrBuf,nbytes,mode);
  *doneFlag=true;
- os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 corr snapshot %{public}s (%u B, total=%llu)",snapPath,nbytes,(unsigned long long)totalW);
+ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 corr snapshot %{public}s (%u B, total=%llu, force=%d)",snapPath,nbytes,(unsigned long long)totalW,(int)force);
 }
 
 extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
  constexpr size_t slotBytes=4096, slots=128;
  using ull=unsigned long long;
  constexpr size_t pageLength=sizeof("RT3 ff ffffffffffffffff ffffffffffffffff ffffffffffffffff")-1;
- static_assert(pageLength<90 && (16+16+13+12+4+2)*(pageLength+1)+128<slotBytes);
+ static_assert(pageLength<90 && (16+16+13+12+4+2+5)*(pageLength+1)+80<slotBytes);
  if(!gPhase1 || !gDevice)return;
  Phase1PthreadGuard lock(&gPhase1SampleMutex);
  if(sequence<=gPhase1LastSeq) sequence=gPhase1LastSeq+1;
@@ -5779,6 +5919,7 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
 
  static int fd=-1;
  static mode_t fileMode=0600;
+ if(!gPhase1StartSec) gPhase1StartSec=time(nullptr);
  if(fd<0) {
   const char *outEnv=getenv("SHENG_PHASE1_OUT");
   const bool isObs5=(outEnv && *outEnv);
@@ -5813,16 +5954,25 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
   }
  }
  phase1ResolveTurnipLocked();
- uint64_t rt[97]={},tu[37]={},tu2[36]={},pf1[12]={};uint32_t written=0,pfWritten=0;
+ uint64_t rt[97]={},tu[37]={},tu2[36]={},pf1[12]={},imFull[64]={};uint32_t written=0,pfWritten=0,imWritten=0;
  const bool haveRt=nmb_device_phase1_report(gDevice,rt,97,&written) && written==97 && rt[0]==3;
  const bool haveTu=gPhase1SnapshotTu1 && gPhase1SnapshotTu1(tu,37)==37 && tu[0]==1;
  const bool haveTu2=gPhase1SnapshotTu2 && gPhase1SnapshotTu2(tu2,36)==36 && tu2[0]==2;
  const bool havePf1=nmb_device_phase1_pf_report(gDevice,pf1,12,&pfWritten) && pfWritten==12 && pf1[0]==1;
+ const bool haveIm=nmb_device_phase1_im_report(gDevice,imFull,64,&imWritten) && imWritten==64 && imFull[0]==1;
+ uint64_t imRing[15]={};
+ if(haveIm) {
+  for(unsigned i=0;i<5;++i) {
+   imRing[i]=imFull[1+i*3+2];     // subcause_copy_bytes[0..4]
+   imRing[5+i]=imFull[1+i*3+1];   // subcause_copies[0..4]
+   imRing[10+i]=imFull[58+i];     // submit_hist[0..4]
+  }
+ }
  uint64_t views[]={rt[96],gSurfaceViewReadOnly.load(std::memory_order_relaxed),
   gSurfaceViewWritable.load(std::memory_order_relaxed),gSurfaceViewUnknown.load(std::memory_order_relaxed),
   gFullScreenBgraStride.load(std::memory_order_relaxed)};
  char slot[slotBytes]={};
- const unsigned mask=unsigned(haveRt)|(unsigned(haveTu)<<1)|(unsigned(haveTu2)<<2)|(unsigned(havePf1)<<3);
+ const unsigned mask=unsigned(haveRt)|(unsigned(haveTu)<<1)|(unsigned(haveTu2)<<2)|(unsigned(havePf1)<<3)|(unsigned(haveIm)<<4);
  size_t at=(size_t)snprintf(slot,sizeof slot,"P1B %016llx %016llx %x\n",(ull)sequence,(ull)nowUs(),mask);
  auto pages=[&](const char *name,const uint64_t *data,unsigned count) {
   for(unsigned i=0;i<count;i+=3) {
@@ -5834,6 +5984,7 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
  if(haveTu)pages("TU1",tu,37);
  if(haveTu2)pages("TU2",tu2,36);
  if(havePf1)pages("PF1",pf1,12);
+ if(haveIm)pages("IM1",imRing,15);
  pages("VW1",views,5);
  uint32_t hash=2166136261u;
  for(size_t i=0;i<at;++i)hash=(hash^(unsigned char)slot[i])*16777619u;
@@ -5852,11 +6003,13 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    const uint32_t nbytes=gPhase1SnapshotCorr(gPhase1CorrBuf,(uint32_t)sizeof gPhase1CorrBuf,&totalW,&dropped);
    if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
   }
+  if(haveIm) phase1WriteImJsonLocked(imFull,fileMode);
   if(!gPhase1IsObs5) {
-   if(!gPhase1SnappedDrag && access("/Users/Shared/unixnu-test/obs5/snap.drag",F_OK)==0)
-    phase1WriteCorrSnapLocked("drag",fileMode);
-   if(!gPhase1SnappedCc && access("/Users/Shared/unixnu-test/obs5/snap.cc",F_OK)==0)
-    phase1WriteCorrSnapLocked("cc",fileMode);
+   struct stat mst={};
+   if(!gPhase1SnappedDrag && stat("/Users/Shared/unixnu-test/obs5/snap.drag",&mst)==0 && mst.st_mtimespec.tv_sec>=gPhase1StartSec)
+    phase1WriteCorrSnapLocked("drag",fileMode,false);
+   if(!gPhase1SnappedCc && stat("/Users/Shared/unixnu-test/obs5/snap.cc",&mst)==0 && mst.st_mtimespec.tv_sec>=gPhase1StartSec)
+    phase1WriteCorrSnapLocked("cc",fileMode,false);
   }
   if(done==slotBytes)return;
  }
@@ -5869,12 +6022,13 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
 
 extern "C" __attribute__((visibility("default"))) void native_bridge_metal_phase1_flush(void) {
  native_bridge_metal_phase1_sample(0);
+ journalFlush();
 }
 extern "C" void native_bridge_metal_phase1_snapshot_corr(const char *tag) {
  if(!gPhase1 || !gDevice || !tag || !*tag) return;
  if(!gPhase1RootDir[0]) native_bridge_metal_phase1_sample(0);
  Phase1PthreadGuard lock(&gPhase1SampleMutex);
- phase1WriteCorrSnapLocked(tag,0600);
+ phase1WriteCorrSnapLocked(tag,0600,true);
 }
 extern "C" __attribute__((visibility("default"))) uint64_t native_bridge_metal_shared_event_handle_calls(void) {
  return gSharedEventHandleCalls.load(std::memory_order_relaxed);

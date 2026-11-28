@@ -1,0 +1,1931 @@
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 75aceaab0..9a26b6133 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -249,6 +249,8 @@ impl BlitCommandEncoder {
+             building.wrote_host();
+         }
+         building.overs_after(overs, false);
++        building.record_manifest_texture(source.object(), Access::Read);
++        building.record_manifest_texture(destination.object(), Access::Write);
+         let (read, write) = match copy.shared {
+             false => (
+                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+@@ -485,6 +487,8 @@ impl BlitCommandEncoder {
+         building.overs_before(overs, false)?;
+         let command = building.ordered_command()?;
+         building.overs_after(overs, false);
++        building.record_manifest_buffer_subrange(source.object(), source_offset, size, Access::Read);
++        building.record_manifest_buffer_subrange(destination.object(), destination_offset, size, Access::Write);
+         // Marked after `ordered_command`, as a copy into a buffer is.
+         if destination.is_shared() {
+             building.wrote_host();
+@@ -610,6 +614,13 @@ impl BlitCommandEncoder {
+         building.overs_before(overs, false)?;
+         let command = building.ordered_command()?;
+         building.overs_after(overs, false);
++        if into_image {
++            building.record_manifest_buffer(buffer.object(), Access::Read);
++            building.record_manifest_texture(texture.object(), Access::Write);
++        } else {
++            building.record_manifest_texture(texture.object(), Access::Read);
++            building.record_manifest_buffer(buffer.object(), Access::Write);
++        }
+         // Marked after `ordered_command`, which may have split the recording at a signal: the
+         // mark is the copy's own segment's.
+         let host = match into_image {
+@@ -734,6 +745,12 @@ impl BlitCommandEncoder {
+         building.overs_before(overs, false)?;
+         let command = building.ordered_command()?;
+         building.overs_after(overs, false);
++        building.record_manifest_buffer_subrange(
++            buffer.object(),
++            offset.saturating_sub(base),
++            length,
++            Access::Write,
++        );
+         // Marked after `ordered_command`, as a copy into a buffer is.
+         if buffer.is_shared() {
+             building.wrote_host();
+@@ -896,6 +913,7 @@ impl BlitCommandEncoder {
+             building.wrote_host();
+         }
+         building.overs_after(overs, false);
++        building.record_manifest_texture(texture.object(), Access::ReadWrite);
+         use vk::AccessFlags2 as A;
+         use vk::PipelineStageFlags2 as S;
+         let (read, write) = (
+@@ -1107,6 +1125,10 @@ impl BlitCommandEncoder {
+             let command = building.ordered_command()?;
+             // Marked after `ordered_command`, as a copy into a Shared buffer is.
+             building.wrote_host();
++            building.record_manifest_range(
++                buffer.object().host_block_import_subrange(0, buffer.length()),
++                Access::Write,
++            );
+             let earlier = [memory_barrier(Reach::Commands)];
+             let written = [written()];
+             let device = &core.device;
+@@ -1182,6 +1204,7 @@ impl BlitCommandEncoder {
+         building.overs_before(overs, false)?;
+         let command = building.release_command()?;
+         building.overs_after(overs, false);
++        building.record_manifest_buffer(buffer.object(), Access::Write);
+         let release = [vk::BufferMemoryBarrier2::default()
+             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+@@ -1250,8 +1273,9 @@ impl BlitCommandEncoder {
+             building.overs_before(overs(), false)?;
+         }
+         let command = building.release_command()?;
+-        if buffer.is_some() {
++        if let Some(buffer) = &buffer {
+             building.overs_after(overs(), false);
++            building.record_manifest_buffer(buffer.object(), Access::Write);
+         }
+         let family = surface.family();
+         let buffers: Vec<vk::BufferMemoryBarrier2<'static>> = (buffer.iter())
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index f98dd9116..ceca317f6 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -118,6 +118,32 @@ impl Drop for DeviceCopy {
+ }
+ 
+ impl BufferInner {
++    /// If GPU commands reach this buffer directly inside an imported `HostMemory` block (i.e. not
++    /// via a Managed private `DeviceCopy`), returns `(memory, start, end, total_mem_len)`.
++    pub(crate) fn host_import_range(&self) -> Option<crate::obs3::ImportedRange> {
++        if self.copy.is_some() {
++            return None;
++        }
++        self.host_block_import_subrange(0, self.length)
++    }
++
++    /// Subrange `[offset, offset + len)` within this buffer if directly backed by imported host memory.
++    pub(crate) fn host_import_subrange(&self, offset: u64, len: u64) -> Option<crate::obs3::ImportedRange> {
++        if self.copy.is_some() {
++            return None;
++        }
++        self.host_block_import_subrange(offset, len)
++    }
++
++    /// Subrange `[offset, offset + len)` of the buffer's host block (including Managed CPU block).
++    pub(crate) fn host_block_import_subrange(&self, offset: u64, len: u64) -> Option<crate::obs3::ImportedRange> {
++        let (mem, base, block_len) = self.block.memory.host_import_memory()?;
++        let mem_end = base.saturating_add(block_len);
++        let start = base.saturating_add(self.offset).saturating_add(offset);
++        let end = start.saturating_add(len).min(mem_end);
++        Some((mem, start, end, mem_end))
++    }
++
+     /// Its bytes' placement in its heap, where it was placed in one (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+         self.place.as_ref()
+diff --git a/crates/metal2vulkan-runtime/src/capture.rs b/crates/metal2vulkan-runtime/src/capture.rs
+index 85f68cdce..bebf33d26 100644
+--- a/crates/metal2vulkan-runtime/src/capture.rs
++++ b/crates/metal2vulkan-runtime/src/capture.rs
+@@ -232,6 +232,8 @@ pub(crate) struct CopyIn {
+     /// Its pair of timestamp queries, its start written first and its end last
+     /// ([`times::begin_own`]); None where it runs untimed.
+     pub(crate) stamps: Option<times::Pair>,
++    pub(crate) manifest: crate::obs3::AccessManifest,
++    pub(crate) im_upload_bytes: u64,
+ }
+ 
+ impl CopyIn {
+@@ -291,7 +293,7 @@ pub(crate) fn copy_in(core: &Core, named: &[Modified], number: u64) -> Result<Co
+     // blocks' and the device copies' buffers have transfer usage, each region lies in them, and
+     // what takes the copy-in keeps each block and device copy until it retires; each image is in
+     // its home layout between commands, and the copy-in holds it.
+-    unsafe {
++    let im_upload_bytes = unsafe {
+         for modified in named {
+             let (from, base) = modified.cpu.memory.range(modified.offset);
+             let (to, _) = modified.copy.range(0);
+@@ -308,10 +310,11 @@ pub(crate) fn copy_in(core: &Core, named: &[Modified], number: u64) -> Result<Co
+             true => {
+                 record::barrier(device, command, Reach::Commands);
+                 core.counters.count(Metric::Barriers);
++                0
+             }
+             false => over::record_side(device, command, &into_copies, true, &core.counters),
+         }
+-    }
++    };
+     times::end_own(device, command, stamps);
+     // SAFETY: the command buffer is recording, and only this thread has it.
+     if let Err(result) = unsafe { device.end_command_buffer(command) } {
+@@ -322,12 +325,26 @@ pub(crate) fn copy_in(core: &Core, named: &[Modified], number: u64) -> Result<Co
+             result,
+         });
+     }
++    let mut manifest = crate::obs3::AccessManifest::default();
++    for modified in named {
++        if let Some((mem, base, block_len)) = modified.cpu.memory.host_import_memory() {
++            let mem_end = base.saturating_add(block_len);
++            for &(start, end) in &modified.ranges {
++                let s = base.saturating_add(modified.offset).saturating_add(start);
++                let e = base.saturating_add(modified.offset).saturating_add(end);
++                manifest.record(mem, s, e, mem_end, crate::obs3::ACCESS_READ);
++            }
++        }
++    }
++    manifest.record_over_copies(&into_copies, true);
+     Ok(CopyIn {
+         recorder,
+         command,
+         modified: named.to_vec(),
+         images: into.into_iter().map(|(_, image)| image).collect(),
+         stamps,
++        manifest,
++        im_upload_bytes,
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2d96895fc..bf4dd6a1e 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -360,6 +360,10 @@ pub(crate) struct Segment {
+     /// where it has any: staged, a command buffer of moves leads it where the checks find one
+     /// owed.
+     pub(crate) aliased: Option<Box<Aliased>>,
++    /// OBS-3 shadow access manifest for imported host-memory blocks touched by this segment.
++    pub(crate) manifest: crate::obs3::AccessManifest,
++    /// INV-IM total `ImageMemory` upload bytes recorded in this segment.
++    pub(crate) im_upload_bytes: u64,
+ }
+ 
+ pub(crate) struct Handlers {
+@@ -1066,9 +1070,10 @@ impl Building {
+                     // SAFETY: the command buffer records outside any render pass and keeps each
+                     // texture, which holds its buffer, until it retires; each image is in its
+                     // home layout between commands.
+-                    unsafe {
++                    let _ = unsafe {
+                         over::record_side(&core.device, command, &back, false, &core.counters)
+                     };
++                    self.last().manifest.record_over_copies(&back, false);
+                     self.host_written |= back.iter().any(|copy| copy.shared);
+                 }
+                 // Its end barrier pays what is owed and starts the hazard sets again.
+@@ -1539,6 +1544,36 @@ impl Building {
+ 
+     /// Whether the commands track what they write for textures over a buffer in an image of
+     /// their own (`crate::over`): while any lives.
++    pub(crate) fn record_manifest_range(
++        &mut self,
++        range: Option<crate::obs3::ImportedRange>,
++        access: Access,
++    ) {
++        self.last().manifest.record_range(range, access);
++    }
++
++    pub(crate) fn record_manifest_buffer(&mut self, buffer: &BufferInner, access: Access) {
++        self.record_manifest_range(buffer.host_import_range(), access);
++    }
++
++    pub(crate) fn record_manifest_buffer_subrange(
++        &mut self,
++        buffer: &BufferInner,
++        offset: u64,
++        len: u64,
++        access: Access,
++    ) {
++        self.record_manifest_range(buffer.host_import_subrange(offset, len), access);
++    }
++
++    pub(crate) fn record_manifest_texture(&mut self, texture: &TextureInner, access: Access) {
++        self.record_manifest_range(texture.host_import_range(), access);
++    }
++
++    pub(crate) fn mark_manifest_incomplete(&mut self, reason: u32) {
++        self.last().manifest.mark_incomplete(reason);
++    }
++
+     pub(crate) fn copies_over(&self) -> bool {
+         self.device.core().copied_overs.load(Ordering::Relaxed) > 0
+     }
+@@ -1599,7 +1634,12 @@ impl Building {
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+         // which holds its buffer, until it retires; each image is in its home layout between
+         // commands.
+-        let host = unsafe { over::record(&core.device, command, &copies, &core.counters) };
++        let (host, im_upload) =
++            unsafe { over::record(&core.device, command, &copies, &core.counters) };
++        let seg = self.last();
++        seg.manifest.record_over_copies(&copies.back, false);
++        seg.manifest.record_over_copies(&copies.into, true);
++        seg.im_upload_bytes = seg.im_upload_bytes.saturating_add(im_upload);
+         self.host_written |= host;
+         Ok(())
+     }
+@@ -1619,7 +1659,8 @@ impl Building {
+         // SAFETY: the command buffer records outside any render pass and keeps each image, and
+         // each buffer through its texture or below, until it retires; each image is in its home
+         // layout between commands.
+-        unsafe { over::record_side(&core.device, command, &copies, false, &core.counters) };
++        let _ = unsafe { over::record_side(&core.device, command, &copies, false, &core.counters) };
++        self.last().manifest.record_over_copies(&copies, false);
+         self.gpu
+             .images
+             .extend(backs.into_iter().map(|(_, _, image)| image));
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index b7ce764db..430b61af0 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -869,6 +869,7 @@ struct Atomics {
+     obs5_turnip_submit_seq_fn: AtomicUsize,
+     obs5_rendering_interrupts: AtomicU64,
+     obs5_address_dispatches: AtomicU64,
++    im: crate::obs3::ImCounters,
+     /// The first [`OVER_COPY_KINDS`] kinds copied, in that order ([`Counters::over_copy_kinds`]).
+     over_kinds: Mutex<Vec<OverCopyKind>>,
+     over_copies_unkept_kind: AtomicU64,
+@@ -1701,6 +1702,51 @@ impl Counters {
+ 
+     /// Cumulative `(rendering_interrupts, address_dispatches)` recorded when phase-1 observation
+     /// is active (fills fields not yet split in `Metrics` on `UniXNU/metal2vulkan@87a869f7`).
++    /// Enables or disables chaining the private Darwin OBS-3 submit access manifest on
++    /// `vkQueueSubmit2`. Off by default so non-Darwin ICDs and upstream CTS never see it.
++    pub fn set_darwin_submit_manifest(&self, enabled: bool) {
++        self.atomics
++            .im
++            .darwin_submit_manifest
++            .store(enabled, Relaxed);
++    }
++
++    pub(crate) fn darwin_submit_manifest_enabled(&self) -> bool {
++        self.atomics.im.darwin_submit_manifest.load(Relaxed)
++    }
++
++    pub(crate) fn next_manifest_seq(&self) -> u64 {
++        self.atomics.im.next_manifest_seq.fetch_add(1, Relaxed) + 1
++    }
++
++    pub(crate) fn record_im_create(&self, info: crate::obs3::ImDiagInfo) -> crate::obs3::ImCopyMeta {
++        self.atomics.im.record_create(info)
++    }
++
++    pub(crate) fn record_im_copy(&self, meta: crate::obs3::ImCopyMeta, into: bool, bytes: u64) {
++        self.atomics.im.record_copy(meta, into, bytes);
++    }
++
++    pub(crate) fn record_im_submit(&self, im_upload_bytes: u64) {
++        self.atomics.im.record_submit(im_upload_bytes);
++    }
++
++    /// Optional INV-IM `ImageMemory` sub-cause & cross-tabulation snapshot (`IM1`, 64 `u64` words).
++    pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]> {
++        if !self.phase1 {
++            return None;
++        }
++        Some(self.atomics.im.snapshot())
++    }
++
++    /// Optional INV-IM bounded Top-16 `ImageMemory` attribution entries (16 `u64` words per entry).
++    pub fn phase1_im_top16(&self) -> Vec<[u64; 16]> {
++        if !self.phase1 {
++            return Vec::new();
++        }
++        self.atomics.im.top16()
++    }
++
+     pub fn phase1_runtime_extras(&self) -> [u64; 2] {
+         [
+             self.atomics.obs5_rendering_interrupts.load(Relaxed),
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index ee01d2ed5..05ac717b1 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -252,6 +252,7 @@ pub struct ComputeCommandEncoder {
+     /// element, or one the device cannot write without a format
+     /// ([`TextureObject::storage_gap`]).
+     declared_unstored_write: Option<StorageGap>,
++    used_heap: bool,
+     /// The module, workgroup size and `VkPipeline` of the last dispatch, while the state, the
+     /// threadgroup memory lengths and the imageblock size are unchanged.
+     last: Option<Last>,
+@@ -485,6 +486,7 @@ impl CommandBuffer {
+             declared: Vec::new(),
+             declared_shared_write: false,
+             declared_unstored_write: None,
++            used_heap: false,
+             last: None,
+             parameters: Parameters::default(),
+             wrote: false,
+@@ -832,7 +834,7 @@ impl ComputeCommandEncoder {
+     ) -> Result<(), Error> {
+         let writes = usage.access().is_some_and(Access::writes);
+         let building = self.building();
+-        let (id, shared, unstored, texture, span, place) = match resource {
++        let (id, shared, unstored, texture, span, import, place) = match resource {
+             Resource::Buffer(buffer) => {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+@@ -847,6 +849,7 @@ impl ComputeCommandEncoder {
+                     None,
+                     None,
+                     Some(buffer.span()),
++                    BufferObject::object(buffer).host_import_range(),
+                     BufferObject::object(buffer).placement().cloned(),
+                 )
+             }
+@@ -868,6 +871,7 @@ impl ComputeCommandEncoder {
+                     texture.storage_gap(true, false),
+                     Some(lent),
+                     None,
++                    None,
+                     TextureObject::object(texture).placement().cloned(),
+                 )
+             }
+@@ -895,7 +899,7 @@ impl ComputeCommandEncoder {
+             Some((_, declared, ..)) => *declared = merge(*declared, access),
+             None => {
+                 self.copied += over::copied(texture.as_deref());
+-                self.declared.push((id, access, texture, span, place));
++                self.declared.push((id, access, texture, span, import, place));
+             }
+         }
+         Ok(())
+@@ -915,6 +919,7 @@ impl ComputeCommandEncoder {
+         let building = self.building();
+         let block = building.device.block(heap)?;
+         building.keep_block(&block);
++        self.used_heap = true;
+         Ok(())
+     }
+ 
+@@ -1278,6 +1283,33 @@ impl ComputeCommandEncoder {
+             if self.facts.host {
+                 building.wrote_host();
+             }
++            // OBS-3: unconditionally record all imported host-memory accesses & escape hatches.
++            if interface.reads_unbound || interface.writes_unbound {
++                building.mark_manifest_incomplete(crate::obs3::MANIFEST_REASON_UNBOUND_ESCAPE);
++            }
++            if self.used_heap {
++                building.mark_manifest_incomplete(crate::obs3::MANIFEST_REASON_USE_HEAP);
++            }
++            for &(slot, access) in &interface.buffers {
++                if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
++                    building.record_manifest_buffer(BufferObject::object(&**buffer), access);
++                }
++            }
++            for &(slot, access) in &interface.textures {
++                if let Some(Some(texture)) = self.textures.get(slot as usize) {
++                    building.record_manifest_texture(TextureObject::object(&**texture), access);
++                }
++            }
++            for (_, access, texture, _, import, _) in &self.declared {
++                if let Some(texture) = texture {
++                    building.record_manifest_texture(TextureObject::object(&**texture), *access);
++                } else if import.is_some() {
++                    building.record_manifest_range(*import, *access);
++                }
++            }
++            if let Grid::Indirect(buffer, _) = grid {
++                building.record_manifest_buffer(BufferObject::object(buffer), Access::Read);
++            }
+             wrote
+         };
+         self.wrote |= wrote;
+@@ -1824,6 +1856,7 @@ pub(crate) type Declared = (
+     Access,
+     Option<Lent<Texture>>,
+     Option<Span>,
++    Option<crate::obs3::ImportedRange>,
+     Option<Arc<Placement>>,
+ );
+ 
+@@ -1891,7 +1924,7 @@ impl Accesses<'_> {
+             });
+         let declared = (self.declared.iter())
+             .filter(move |(_, access, texture, ..)| (buffers || texture.is_some()) && kept(*access))
+-            .filter_map(|(_, access, texture, span, _)| match (texture, span) {
++            .filter_map(|(_, access, texture, span, _, _)| match (texture, span) {
+                 (Some(texture), _) => Some((Reached::Texture(texture), *access)),
+                 (None, span) => span.map(|span| (Reached::Buffer(span), *access)),
+             });
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index bea867fd9..dc82205e8 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -43,6 +43,7 @@ mod instance;
+ mod kept;
+ mod kernel_map;
+ mod memory;
++mod obs3;
+ mod over;
+ mod own;
+ mod pass;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 54d7800ec..1de4a1448 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -409,6 +409,18 @@ impl Memory {
+         self.base
+     }
+ 
++    /// If this block is an imported host-memory allocation (`ImportHandle::HostMemory`), returns
++    /// `(VkDeviceMemory, base_offset, block_len)`.
++    pub(crate) fn host_import_memory(&self) -> Option<(vk::DeviceMemory, u64, u64)> {
++        match self.own {
++            Some(Own::Import {
++                handle: crate::ImportHandle::HostMemory,
++                ..
++            }) => Some((self.memory, self.base, self.len)),
++            _ => None,
++        }
++    }
++
+     /// The `VkBuffer` that commands reach the block's byte `offset` through, and that byte's offset
+     /// in it: the allocation's buffer, which spans the allocation, at the block's base plus
+     /// `offset`.
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+new file mode 100644
+index 000000000..1a9519969
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -0,0 +1,742 @@
++//! OBS-3 submit access manifest & INV-IM ImageMemory sub-cause instrumentation (count-only; zero behavior change).
++
++use crate::hazard::Access;
++use crate::texture::OverCopy;
++use ash::vk;
++use metal2vulkan::metal::TextureUsage;
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::Mutex;
++
++pub(crate) const ACCESS_READ: u32 = 1 << 0;
++pub(crate) const ACCESS_WRITE: u32 = 1 << 1;
++
++pub(crate) const MANIFEST_REASON_UNBOUND_ESCAPE: u32 = 1 << 0;
++pub(crate) const MANIFEST_REASON_DGC_OR_INDIRECT: u32 = 1 << 1;
++pub(crate) const MANIFEST_REASON_USE_HEAP: u32 = 1 << 2;
++#[allow(dead_code)]
++pub(crate) const MANIFEST_REASON_UNRESOLVED_OBJ: u32 = 1 << 3;
++pub(crate) const MANIFEST_REASON_TRUNCATED: u32 = 1 << 4;
++#[allow(dead_code)]
++pub(crate) const MANIFEST_REASON_ALIAS_UNCERTAIN: u32 = 1 << 5;
++#[allow(dead_code)]
++pub(crate) const MANIFEST_REASON_NO_MANIFEST: u32 = 1 << 6;
++#[allow(dead_code)]
++pub(crate) const MANIFEST_REASON_CHUNK_SPLIT: u32 = 1 << 7;
++
++pub(crate) const MAX_MANIFEST_ACCESSES: usize = 60;
++
++/// Private vendor-reserved VkStructureType matching Turnip `vk_queue.h`.
++pub(crate) const VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU: vk::StructureType =
++    vk::StructureType::from_raw(0x7F00_A101_u32 as i32);
++
++/// `(VkDeviceMemory, start_byte, end_byte, total_memory_len)` for an imported `HostMemory` block.
++pub(crate) type ImportedRange = (vk::DeviceMemory, u64, u64, u64);
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct VkDarwinSubmitAccessEntryUNIXNU {
++    pub(crate) memory: vk::DeviceMemory,
++    pub(crate) offset: u64,
++    pub(crate) size: u64,
++    pub(crate) access: u32,
++    pub(crate) reserved: u32,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct VkDarwinSubmitAccessManifestUNIXNU {
++    pub(crate) s_type: vk::StructureType,
++    pub(crate) p_next: *const c_void,
++    pub(crate) complete: u32,
++    pub(crate) incomplete_flags: u32,
++    pub(crate) entry_count: u32,
++    pub(crate) reserved: u32,
++    pub(crate) manifest_seq: u64,
++    pub(crate) p_entries: *const VkDarwinSubmitAccessEntryUNIXNU,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct ImportedAccess {
++    pub(crate) memory: vk::DeviceMemory,
++    pub(crate) offset: u64,
++    pub(crate) end: u64,
++    pub(crate) access: u32,
++}
++
++#[derive(Clone, Debug)]
++pub(crate) struct AccessManifest {
++    pub(crate) complete: bool,
++    pub(crate) reasons: u32,
++    pub(crate) entries: Vec<ImportedAccess>,
++}
++
++impl Default for AccessManifest {
++    fn default() -> Self {
++        Self {
++            complete: true,
++            reasons: 0,
++            entries: Vec::new(),
++        }
++    }
++}
++
++impl AccessManifest {
++    pub(crate) fn mark_incomplete(&mut self, reason: u32) {
++        self.complete = false;
++        self.reasons |= reason;
++    }
++
++    pub(crate) fn record(
++        &mut self,
++        memory: vk::DeviceMemory,
++        start: u64,
++        end: u64,
++        memory_len: u64,
++        access: u32,
++    ) {
++        let access = access & (ACCESS_READ | ACCESS_WRITE);
++        if access == 0 || memory == vk::DeviceMemory::null() || memory_len == 0 {
++            return;
++        }
++        let lo = start & !4095u64;
++        let hi_raw = end.saturating_add(4095) & !4095u64;
++        let hi = hi_raw.min(memory_len);
++        if lo >= hi {
++            return;
++        }
++        for existing in &mut self.entries {
++            if existing.memory == memory {
++                existing.offset = existing.offset.min(lo);
++                existing.end = existing.end.max(hi);
++                existing.access |= access;
++                return;
++            }
++        }
++        if self.entries.len() >= MAX_MANIFEST_ACCESSES {
++            self.mark_incomplete(MANIFEST_REASON_TRUNCATED);
++            return;
++        }
++        self.entries.push(ImportedAccess {
++            memory,
++            offset: lo,
++            end: hi,
++            access,
++        });
++    }
++
++    pub(crate) fn record_range(&mut self, range: Option<ImportedRange>, access: Access) {
++        let Some((memory, start, end, mem_len)) = range else {
++            return;
++        };
++        let mut bits = 0u32;
++        if access.reads() {
++            bits |= ACCESS_READ;
++        }
++        if access.writes() {
++            bits |= ACCESS_WRITE;
++        }
++        self.record(memory, start, end, mem_len, bits);
++    }
++
++    pub(crate) fn record_over_copies(&mut self, copies: &[OverCopy], into: bool) {
++        let access = if into { ACCESS_READ } else { ACCESS_WRITE };
++        for copy in copies {
++            if let Some((memory, start, end, mem_len)) = copy.host_import {
++                self.record(memory, start, end, mem_len, access);
++            }
++        }
++    }
++
++    pub(crate) fn merge(&mut self, other: &AccessManifest) {
++        self.complete &= other.complete;
++        self.reasons |= other.reasons;
++        for e in &other.entries {
++            // Entries are already page-aligned and clamped to memory_len.
++            let mut merged = false;
++            for existing in &mut self.entries {
++                if existing.memory == e.memory {
++                    existing.offset = existing.offset.min(e.offset);
++                    existing.end = existing.end.max(e.end);
++                    existing.access |= e.access;
++                    merged = true;
++                    break;
++                }
++            }
++            if !merged {
++                if self.entries.len() >= MAX_MANIFEST_ACCESSES {
++                    self.mark_incomplete(MANIFEST_REASON_TRUNCATED);
++                } else {
++                    self.entries.push(*e);
++                }
++            }
++        }
++    }
++
++    pub(crate) fn to_vk_entries(&self) -> Vec<VkDarwinSubmitAccessEntryUNIXNU> {
++        self.entries
++            .iter()
++            .filter_map(|e| {
++                let size = e.end.checked_sub(e.offset)?;
++                if size == 0 {
++                    return None;
++                }
++                Some(VkDarwinSubmitAccessEntryUNIXNU {
++                    memory: e.memory,
++                    offset: e.offset,
++                    size,
++                    access: e.access,
++                    reserved: 0,
++                })
++            })
++            .collect()
++    }
++}
++
++/// Mutually-exclusive sub-cause classification for `OverCause::ImageMemory`.
++#[repr(u8)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ImageMemorySubCause {
++    Dedicated = 0,
++    MemoryTypeBits = 1,
++    RangeHeight4Pad = 2,
++    RangeAlignTail = 3,
++    RangeOffsetOrShort = 4,
++}
++
++pub(crate) fn classify_im_subcause(
++    requires_dedicated: bool,
++    mem_type_ok: bool,
++    at: u64,
++    block_len: u64,
++    height: u32,
++    bytes_per_row: u64,
++    layout_size: u64,
++    req_size: u64,
++) -> ImageMemorySubCause {
++    if requires_dedicated {
++        return ImageMemorySubCause::Dedicated;
++    }
++    if !mem_type_ok {
++        return ImageMemorySubCause::MemoryTypeBits;
++    }
++    let rows = u64::from(height).saturating_mul(bytes_per_row);
++    let height4_size = ((u64::from(height) + 3) & !3).saturating_mul(bytes_per_row);
++    let req_overflows = at.checked_add(req_size).is_none_or(|end| end > block_len);
++    let rows_fit = at.checked_add(rows).is_some_and(|end| end <= block_len);
++    let layout_overflows = at.checked_add(layout_size).is_none_or(|end| end > block_len);
++    if req_overflows && rows_fit && (height % 4 != 0) && layout_size >= height4_size && layout_overflows {
++        return ImageMemorySubCause::RangeHeight4Pad;
++    }
++    if !layout_overflows && req_overflows {
++        return ImageMemorySubCause::RangeAlignTail;
++    }
++    ImageMemorySubCause::RangeOffsetOrShort
++}
++
++pub(crate) fn classify_im_usage(usage: TextureUsage) -> u8 {
++    if usage == TextureUsage::SHADER_READ {
++        0 // shader_read_only
++    } else if usage.contains(TextureUsage::RENDER_TARGET) {
++        1 // render_target
++    } else if usage.contains(TextureUsage::SHADER_WRITE) {
++        2 // shader_write
++    } else {
++        3 // other
++    }
++}
++
++pub(crate) fn classify_im_format(format: vk::Format) -> u8 {
++    match format {
++        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => 0,
++        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => 1,
++        vk::Format::R16G16B16A16_SFLOAT => 2,
++        vk::Format::A2R10G10B10_UNORM_PACK32 | vk::Format::A2B10G10R10_UNORM_PACK32 => 3,
++        vk::Format::R8_UNORM
++        | vk::Format::R8_SRGB
++        | vk::Format::R8G8_UNORM
++        | vk::Format::R8G8_SRGB => 4,
++        _ => 5,
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(crate) struct ImDiagInfo {
++    pub(crate) subcause: ImageMemorySubCause,
++    pub(crate) explicit_modifier: bool,
++    pub(crate) imported: bool,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) bytes_per_row: u64,
++    pub(crate) at: u64,
++    pub(crate) block_len: u64,
++    pub(crate) layout_size: u64,
++    pub(crate) req_size: u64,
++    pub(crate) alignment: u64,
++    pub(crate) vk_format: vk::Format,
++    pub(crate) usage: TextureUsage,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct ImCopyMeta {
++    pub(crate) subcause: u8,
++    pub(crate) tiling: u8,
++    pub(crate) usage_cls: u8,
++    pub(crate) fmt_bucket: u8,
++    pub(crate) source: u8,
++    pub(crate) top16_slot: u16,
++}
++
++const IM_TRACK_CAP: usize = 256;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct ImTopKey {
++    width: u32,
++    height: u32,
++    bytes_per_row: u64,
++    at: u64,
++    block_len: u64,
++    layout_size: u64,
++    req_size: u64,
++    alignment: u64,
++    vk_format_raw: i32,
++    usage_bits: u32,
++    flags: u32, // bit0 explicit_modifier, bit1 imported, bits[15:8] subcause
++}
++
++struct ImTopSlotCounters {
++    creates: AtomicU64,
++    upload_copies: AtomicU64,
++    upload_bytes: AtomicU64,
++    readback_copies: AtomicU64,
++    readback_bytes: AtomicU64,
++}
++
++impl Default for ImTopSlotCounters {
++    fn default() -> Self {
++        Self {
++            creates: AtomicU64::new(0),
++            upload_copies: AtomicU64::new(0),
++            upload_bytes: AtomicU64::new(0),
++            readback_copies: AtomicU64::new(0),
++            readback_bytes: AtomicU64::new(0),
++        }
++    }
++}
++
++pub(crate) struct ImCounters {
++    pub(crate) darwin_submit_manifest: AtomicBool,
++    pub(crate) next_manifest_seq: AtomicU64,
++    // Each bucket holds [creates, copies, copy_bytes].
++    subcauses: [[AtomicU64; 3]; 5],
++    tiling: [[AtomicU64; 3]; 2],
++    usage_cls: [[AtomicU64; 3]; 4],
++    fmt_bucket: [[AtomicU64; 3]; 6],
++    source: [[AtomicU64; 3]; 2],
++    // Per-submit IM upload byte histogram: ==0, (0,1M], (1,4M], (4,8M], >8M
++    submit_hist: [AtomicU64; 5],
++    max_single_submit: AtomicU64,
++    top_keys: Mutex<Vec<ImTopKey>>,
++    top_slots: Vec<ImTopSlotCounters>,
++}
++
++impl Default for ImCounters {
++    fn default() -> Self {
++        Self {
++            darwin_submit_manifest: AtomicBool::new(false),
++            next_manifest_seq: AtomicU64::new(0),
++            subcauses: Default::default(),
++            tiling: Default::default(),
++            usage_cls: Default::default(),
++            fmt_bucket: Default::default(),
++            source: Default::default(),
++            submit_hist: Default::default(),
++            max_single_submit: AtomicU64::new(0),
++            top_keys: Mutex::new(Vec::new()),
++            top_slots: (0..IM_TRACK_CAP).map(|_| ImTopSlotCounters::default()).collect(),
++        }
++    }
++}
++
++impl ImCounters {
++    pub(crate) fn record_create(&self, info: ImDiagInfo) -> ImCopyMeta {
++        let sc = info.subcause as u8;
++        let til = if info.explicit_modifier { 0u8 } else { 1u8 };
++        let ucls = classify_im_usage(info.usage);
++        let fbk = classify_im_format(info.vk_format);
++        let src = if info.imported { 0u8 } else { 1u8 };
++
++        self.subcauses[sc as usize][0].fetch_add(1, Relaxed);
++        self.tiling[til as usize][0].fetch_add(1, Relaxed);
++        self.usage_cls[ucls as usize][0].fetch_add(1, Relaxed);
++        self.fmt_bucket[fbk as usize][0].fetch_add(1, Relaxed);
++        self.source[src as usize][0].fetch_add(1, Relaxed);
++
++        let flags = (u32::from(info.explicit_modifier))
++            | (u32::from(info.imported) << 1)
++            | (u32::from(sc) << 8);
++        let key = ImTopKey {
++            width: info.width,
++            height: info.height,
++            bytes_per_row: info.bytes_per_row,
++            at: info.at,
++            block_len: info.block_len,
++            layout_size: info.layout_size,
++            req_size: info.req_size,
++            alignment: info.alignment,
++            vk_format_raw: info.vk_format.as_raw(),
++            usage_bits: (u32::from(info.usage.contains(TextureUsage::SHADER_READ)) << 0)
++                | (u32::from(info.usage.contains(TextureUsage::SHADER_WRITE)) << 1)
++                | (u32::from(info.usage.contains(TextureUsage::RENDER_TARGET)) << 2)
++                | (u32::from(info.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW)) << 4),
++            flags,
++        };
++        let mut slot = u16::MAX;
++        if let Ok(mut keys) = self.top_keys.lock() {
++            if let Some(idx) = keys.iter().position(|k| *k == key) {
++                slot = idx as u16;
++            } else if keys.len() < IM_TRACK_CAP {
++                slot = keys.len() as u16;
++                keys.push(key);
++            }
++        }
++        if (slot as usize) < self.top_slots.len() {
++            self.top_slots[slot as usize].creates.fetch_add(1, Relaxed);
++        }
++        ImCopyMeta {
++            subcause: sc,
++            tiling: til,
++            usage_cls: ucls,
++            fmt_bucket: fbk,
++            source: src,
++            top16_slot: slot,
++        }
++    }
++
++    pub(crate) fn record_copy(&self, meta: ImCopyMeta, into: bool, bytes: u64) {
++        self.subcauses[meta.subcause as usize][1].fetch_add(1, Relaxed);
++        self.subcauses[meta.subcause as usize][2].fetch_add(bytes, Relaxed);
++        self.tiling[meta.tiling as usize][1].fetch_add(1, Relaxed);
++        self.tiling[meta.tiling as usize][2].fetch_add(bytes, Relaxed);
++        self.usage_cls[meta.usage_cls as usize][1].fetch_add(1, Relaxed);
++        self.usage_cls[meta.usage_cls as usize][2].fetch_add(bytes, Relaxed);
++        self.fmt_bucket[meta.fmt_bucket as usize][1].fetch_add(1, Relaxed);
++        self.fmt_bucket[meta.fmt_bucket as usize][2].fetch_add(bytes, Relaxed);
++        self.source[meta.source as usize][1].fetch_add(1, Relaxed);
++        self.source[meta.source as usize][2].fetch_add(bytes, Relaxed);
++        if (meta.top16_slot as usize) < self.top_slots.len() {
++            let s = &self.top_slots[meta.top16_slot as usize];
++            if into {
++                s.upload_copies.fetch_add(1, Relaxed);
++                s.upload_bytes.fetch_add(bytes, Relaxed);
++            } else {
++                s.readback_copies.fetch_add(1, Relaxed);
++                s.readback_bytes.fetch_add(bytes, Relaxed);
++            }
++        }
++    }
++
++    pub(crate) fn record_submit(&self, im_upload_bytes: u64) {
++        let bucket = if im_upload_bytes == 0 {
++            0
++        } else if im_upload_bytes <= (1 << 20) {
++            1
++        } else if im_upload_bytes <= (4 << 20) {
++            2
++        } else if im_upload_bytes <= (8 << 20) {
++            3
++        } else {
++            4
++        };
++        self.submit_hist[bucket].fetch_add(1, Relaxed);
++        self.max_single_submit.fetch_max(im_upload_bytes, Relaxed);
++    }
++
++    pub(crate) fn snapshot(&self) -> [u64; 64] {
++        let mut out = [0u64; 64];
++        out[0] = 1; // schema version
++        let mut idx = 1;
++        for row in &self.subcauses {
++            for c in row {
++                out[idx] = c.load(Relaxed);
++                idx += 1;
++            }
++        }
++        for row in &self.tiling {
++            for c in row {
++                out[idx] = c.load(Relaxed);
++                idx += 1;
++            }
++        }
++        for row in &self.usage_cls {
++            for c in row {
++                out[idx] = c.load(Relaxed);
++                idx += 1;
++            }
++        }
++        for row in &self.fmt_bucket {
++            for c in row {
++                out[idx] = c.load(Relaxed);
++                idx += 1;
++            }
++        }
++        for row in &self.source {
++            for c in row {
++                out[idx] = c.load(Relaxed);
++                idx += 1;
++            }
++        }
++        for c in &self.submit_hist {
++            out[idx] = c.load(Relaxed);
++            idx += 1;
++        }
++        out[idx] = self.max_single_submit.load(Relaxed);
++        debug_assert_eq!(idx, 63);
++        out
++    }
++
++    pub(crate) fn top16(&self) -> Vec<[u64; 16]> {
++        let keys = match self.top_keys.lock() {
++            Ok(g) => g.clone(),
++            Err(_) => return Vec::new(),
++        };
++        let mut rows: Vec<[u64; 16]> = keys
++            .iter()
++            .enumerate()
++            .map(|(i, k)| {
++                let s = &self.top_slots[i];
++                [
++                    u64::from(k.width),
++                    u64::from(k.height),
++                    k.bytes_per_row,
++                    k.at,
++                    k.block_len,
++                    k.layout_size,
++                    k.req_size,
++                    k.alignment,
++                    k.vk_format_raw as u32 as u64,
++                    u64::from(k.usage_bits),
++                    u64::from(k.flags),
++                    s.creates.load(Relaxed),
++                    s.upload_copies.load(Relaxed),
++                    s.upload_bytes.load(Relaxed),
++                    s.readback_copies.load(Relaxed),
++                    s.readback_bytes.load(Relaxed),
++                ]
++            })
++            .collect();
++        rows.sort_by(|a, b| {
++            let bytes_a = a[13].saturating_add(a[15]);
++            let bytes_b = b[13].saturating_add(b[15]);
++            bytes_b.cmp(&bytes_a).then_with(|| b[11].cmp(&a[11]))
++        });
++        rows.truncate(16);
++        rows
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn obs3_manifest_coalesce_and_align() {
++        let mut m = AccessManifest::default();
++        let mem = vk::DeviceMemory::from_raw(0x1001);
++        m.record(mem, 5000, 9000, 65536, ACCESS_READ);
++        m.record(mem, 8192, 17000, 65536, ACCESS_WRITE);
++        assert!(m.complete);
++        assert_eq!(m.reasons, 0);
++        assert_eq!(m.entries.len(), 1);
++        assert_eq!(m.entries[0].offset, 4096);
++        assert_eq!(m.entries[0].end, 20480);
++        assert_eq!(m.entries[0].access, ACCESS_READ | ACCESS_WRITE);
++    }
++
++    #[test]
++    fn obs3_manifest_truncation_at_60() {
++        let mut m = AccessManifest::default();
++        for i in 1..=65u64 {
++            m.record(vk::DeviceMemory::from_raw(i), 0, 4096, 4096, ACCESS_READ);
++        }
++        assert!(!m.complete);
++        assert_ne!(m.reasons & MANIFEST_REASON_TRUNCATED, 0);
++        assert_eq!(m.entries.len(), MAX_MANIFEST_ACCESSES);
++    }
++
++    #[test]
++    fn obs3_manifest_merge_and_semantics() {
++        let mut a = AccessManifest::default();
++        let mut b = AccessManifest::default();
++        let m1 = vk::DeviceMemory::from_raw(1);
++        let m2 = vk::DeviceMemory::from_raw(2);
++        a.record(m1, 4096, 8192, 32768, ACCESS_READ);
++        b.record(m1, 0, 4096, 32768, ACCESS_WRITE);
++        b.record(m2, 4096, 12288, 32768, ACCESS_WRITE);
++        a.merge(&b);
++        assert!(a.complete);
++        assert_eq!(a.entries.len(), 2);
++        assert_eq!(a.entries[0].offset, 0);
++        assert_eq!(a.entries[0].end, 8192);
++        assert_eq!(a.entries[0].access, ACCESS_READ | ACCESS_WRITE);
++
++        let mut c = AccessManifest::default();
++        c.mark_incomplete(MANIFEST_REASON_UNBOUND_ESCAPE);
++        a.merge(&c);
++        assert!(!a.complete);
++        assert_ne!(a.reasons & MANIFEST_REASON_UNBOUND_ESCAPE, 0);
++    }
++
++    #[test]
++    fn obs3_manifest_escape_reasons() {
++        let mut m = AccessManifest::default();
++        m.mark_incomplete(MANIFEST_REASON_DGC_OR_INDIRECT);
++        m.mark_incomplete(MANIFEST_REASON_USE_HEAP);
++        assert!(!m.complete);
++        assert_eq!(
++            m.reasons,
++            MANIFEST_REASON_DGC_OR_INDIRECT | MANIFEST_REASON_USE_HEAP
++        );
++    }
++
++    #[test]
++    fn inv_im_classify_all_five_subcauses() {
++        // 0: Dedicated
++        assert_eq!(
++            classify_im_subcause(true, true, 0, 65536, 100, 256, 25600, 25600),
++            ImageMemorySubCause::Dedicated
++        );
++        // 1: MemoryTypeBits
++        assert_eq!(
++            classify_im_subcause(false, false, 0, 65536, 100, 256, 25600, 25600),
++            ImageMemorySubCause::MemoryTypeBits
++        );
++        // 2: RangeHeight4Pad (e.g. 656x979 BGRA8 Control Center IOSurface, stride 2624, 979*2624=2568896, page-aligned 2572288, align(979,4)=980 -> 980*2624=2571520, wait 977 -> 980*2624=2571520 > 2568192)
++        // Use 656x977 BGRA8 stride 2624: rows=977*2624=2563648, 4K-aligned block_len=2564096, height4=980*2624=2571520 > 2564096!
++        assert_eq!(
++            classify_im_subcause(false, true, 0, 2_564_096, 977, 2624, 980 * 2624, 980 * 2624),
++            ImageMemorySubCause::RangeHeight4Pad
++        );
++        // 3: RangeAlignTail (layout fits in block_len, align64(total_size, align) pushes req_size past block_len)
++        assert_eq!(
++            classify_im_subcause(false, true, 0, 4096, 16, 256, 4096, 4160),
++            ImageMemorySubCause::RangeAlignTail
++        );
++        // 4: RangeOffsetOrShort (at > 0 pushes rows past block_len, or u64 overflow)
++        assert_eq!(
++            classify_im_subcause(false, true, 2048, 4096, 16, 256, 4096, 4096),
++            ImageMemorySubCause::RangeOffsetOrShort
++        );
++        assert_eq!(
++            classify_im_subcause(false, true, u64::MAX - 16, u64::MAX, 16, 256, 4096, 4096),
++            ImageMemorySubCause::RangeOffsetOrShort
++        );
++    }
++
++    #[test]
++    fn inv_im_top16_and_snapshot_accounting() {
++        let im = ImCounters::default();
++        let info = ImDiagInfo {
++            subcause: ImageMemorySubCause::RangeHeight4Pad,
++            explicit_modifier: true,
++            imported: true,
++            width: 656,
++            height: 977,
++            bytes_per_row: 2624,
++            at: 0,
++            block_len: 2_564_096,
++            layout_size: 980 * 2624,
++            req_size: 980 * 2624,
++            alignment: 64,
++            vk_format: vk::Format::B8G8R8A8_UNORM,
++            usage: TextureUsage::SHADER_READ,
++        };
++        let meta = im.record_create(info);
++        im.record_copy(meta, true, 2_563_648);
++        im.record_submit(2_563_648);
++        im.record_submit(0);
++        let snap = im.snapshot();
++        assert_eq!(snap[0], 1);
++        assert_eq!(snap[1 + 2 * 3], 1); // RangeHeight4Pad creates
++        assert_eq!(snap[1 + 2 * 3 + 1], 1); // RangeHeight4Pad copies
++        assert_eq!(snap[1 + 2 * 3 + 2], 2_563_648); // RangeHeight4Pad bytes
++        assert_eq!(snap[58], 1); // == 0 bucket
++        assert_eq!(snap[60], 1); // (1M, 4M] bucket
++        assert_eq!(snap[63], 2_563_648); // max_single_submit
++        let top = im.top16();
++        assert_eq!(top.len(), 1);
++        assert_eq!(top[0][0], 656);
++        assert_eq!(top[0][1], 977);
++        assert_eq!(top[0][11], 1); // creates
++        assert_eq!(top[0][12], 1); // upload copies
++        assert_eq!(top[0][13], 2_563_648); // upload bytes
++    }
++
++    #[test]
++    fn inv_im_height4_rounded_layout_and_true_top16_sort() {
++        // Rounded layout_size slightly larger than exact height4_size still classifies as RangeHeight4Pad.
++        assert_eq!(
++            classify_im_subcause(false, true, 0, 2_564_096, 977, 2624, 980 * 2624 + 64, 980 * 2624 + 64),
++            ImageMemorySubCause::RangeHeight4Pad
++        );
++        // Register 20 early small entries, then 2 late heavy entries; top16() must return the 2 heavy entries first!
++        let im = ImCounters::default();
++        for i in 0..20u32 {
++            let meta = im.record_create(ImDiagInfo {
++                subcause: ImageMemorySubCause::RangeHeight4Pad,
++                explicit_modifier: true,
++                imported: true,
++                width: 32 + i,
++                height: 33,
++                bytes_per_row: 256,
++                at: 0,
++                block_len: 8448,
++                layout_size: 9216,
++                req_size: 9216,
++                alignment: 64,
++                vk_format: vk::Format::B8G8R8A8_UNORM,
++                usage: TextureUsage::SHADER_READ,
++            });
++            im.record_copy(meta, true, 4096);
++        }
++        let heavy1 = im.record_create(ImDiagInfo {
++            subcause: ImageMemorySubCause::RangeHeight4Pad,
++            explicit_modifier: true,
++            imported: true,
++            width: 656,
++            height: 977,
++            bytes_per_row: 2624,
++            at: 0,
++            block_len: 2_564_096,
++            layout_size: 980 * 2624,
++            req_size: 980 * 2624,
++            alignment: 64,
++            vk_format: vk::Format::B8G8R8A8_UNORM,
++            usage: TextureUsage::SHADER_READ,
++        });
++        im.record_copy(heavy1, true, 10_000_000);
++        let heavy2 = im.record_create(ImDiagInfo {
++            subcause: ImageMemorySubCause::RangeHeight4Pad,
++            explicit_modifier: true,
++            imported: true,
++            width: 1200,
++            height: 979,
++            bytes_per_row: 4800,
++            at: 0,
++            block_len: 4_700_160,
++            layout_size: 980 * 4800,
++            req_size: 980 * 4800,
++            alignment: 64,
++            vk_format: vk::Format::B8G8R8A8_UNORM,
++            usage: TextureUsage::SHADER_READ,
++        });
++        im.record_copy(heavy2, true, 25_000_000);
++        let top = im.top16();
++        assert_eq!(top.len(), 16);
++        assert_eq!(top[0][0], 1200);
++        assert_eq!(top[0][13], 25_000_000);
++        assert_eq!(top[1][0], 656);
++        assert_eq!(top[1][13], 10_000_000);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 3acf869ab..2243b12d0 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -413,13 +413,13 @@ pub(crate) unsafe fn record(
+     command: vk::CommandBuffer,
+     copies: &Copies,
+     counters: &Counters,
+-) -> bool {
++) -> (bool, u64) {
+     // SAFETY: the caller's contract.
+-    unsafe {
+-        record_side(device, command, &copies.back, false, counters);
+-        record_side(device, command, &copies.into, true, counters);
+-    }
+-    copies.back.iter().any(|copy| copy.shared)
++    let im_upload = unsafe {
++        let _ = record_side(device, command, &copies.back, false, counters);
++        record_side(device, command, &copies.into, true, counters)
++    };
++    (copies.back.iter().any(|copy| copy.shared), im_upload)
+ }
+ 
+ /// Records `copies` into `command`: each buffer's bytes into its image (`into`), or back, between
+@@ -434,12 +434,13 @@ pub(crate) unsafe fn record_side(
+     copies: &[OverCopy],
+     into: bool,
+     counters: &Counters,
+-) {
++) -> u64 {
+     use vk::AccessFlags2 as A;
+     use vk::PipelineStageFlags2 as S;
+     if copies.is_empty() {
+-        return;
++        return 0;
+     }
++    let mut im_upload_bytes = 0u64;
+     let (layout, access) = match into {
+         true => (vk::ImageLayout::TRANSFER_DST_OPTIMAL, A::TRANSFER_WRITE),
+         false => (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, A::TRANSFER_READ),
+@@ -513,6 +514,12 @@ pub(crate) unsafe fn record_side(
+                 ),
+             }
+             counters.over_copied_directed(copy.bytes, copy.imported, into, copy.kind);
++            if let Some(meta) = copy.im_meta {
++                counters.record_im_copy(meta, into, copy.bytes);
++                if into {
++                    im_upload_bytes = im_upload_bytes.saturating_add(copy.bytes);
++                }
++            }
+         }
+         device.cmd_pipeline_barrier2(
+             command,
+@@ -523,6 +530,7 @@ pub(crate) unsafe fn record_side(
+     }
+     counters.count(Metric::Barriers);
+     counters.count(Metric::Barriers);
++    im_upload_bytes
+ }
+ 
+ /// A copy back a reader of a Managed buffer's device copy takes ([`ManagedOvers::backs`]): the
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a33aac509..a5c5fae5f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -522,7 +522,7 @@ fn slots<'a>(
+         .filter(move |(_, access, texture, ..)| {
+             (buffers || texture.is_some()) && (!written || access.writes())
+         })
+-        .filter_map(|(_, access, texture, span, _)| match (texture, span) {
++        .filter_map(|(_, access, texture, span, _, _)| match (texture, span) {
+             (Some(texture), _) => Some((Reached::Texture(texture), *access)),
+             (None, span) => span.map(|span| (Reached::Buffer(span), *access)),
+         });
+@@ -922,6 +922,23 @@ fn begin(
+         building.wrote_host();
+     }
+     building.overs_after(overs(), false);
++    // OBS-3: unconditionally record render-pass attachments & resolve targets.
++    for t in pass.targets() {
++        let reads = matches!(t.metal_load, crate::LoadAction::Load);
++        let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
++        let access = match (reads, writes) {
++            (true, true) => Access::ReadWrite,
++            (true, false) => Access::Read,
++            (false, true) => Access::Write,
++            (false, false) => Access::Write,
++        };
++        building.record_manifest_texture(TextureObject::object(&t.texture), access);
++    }
++    if pass.resolving {
++        for r in pass.resolves() {
++            building.record_manifest_texture(TextureObject::object(&r.texture), Access::Write);
++        }
++    }
+     building.count(Metric::Passes);
+     let earlier = [memory_barrier(Reach::Commands)];
+     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+@@ -1631,6 +1648,7 @@ impl RenderCommandEncoder {
+                 .copy(&self.core.device, self.command, buffer.device_range())
+         };
+         building.overs_after([(Reached::Buffer(buffer.span()), Access::Write)], false);
++        building.record_manifest_buffer(BufferObject::object(&**buffer), Access::Write);
+         building.wrote_managed(&**buffer);
+         if buffer.is_shared() {
+             building.wrote_host();
+@@ -2020,7 +2038,7 @@ impl RenderCommandEncoder {
+     ) -> Result<(), Error> {
+         let writes = usage.access().is_some_and(Access::writes);
+         let building = self.building();
+-        let (id, host, unstored, texture, span, place) = match resource {
++        let (id, host, unstored, texture, span, import, place) = match resource {
+             Resource::Buffer(buffer) => {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+@@ -2030,6 +2048,7 @@ impl RenderCommandEncoder {
+                 }
+                 building.keep(buffer);
+                 let id = [buffer.id(), buffer.tracked_id()];
++                let import = BufferObject::object(buffer).host_import_range();
+                 let place = BufferObject::object(buffer).placement().cloned();
+                 (
+                     id,
+@@ -2037,6 +2056,7 @@ impl RenderCommandEncoder {
+                     None,
+                     None,
+                     Some(buffer.span()),
++                    import,
+                     place,
+                 )
+             }
+@@ -2057,6 +2077,7 @@ impl RenderCommandEncoder {
+                     texture.storage_gap(true, false),
+                     Some(lent),
+                     None,
++                    None,
+                     TextureObject::object(texture).placement().cloned(),
+                 )
+             }
+@@ -2085,7 +2106,7 @@ impl RenderCommandEncoder {
+             Some((_, each, ..)) => *each = merge(*each, access),
+             None => {
+                 declared.copied += over::copied(texture.as_deref());
+-                declared.each.push((id, access, texture, span, place));
++                declared.each.push((id, access, texture, span, import, place));
+             }
+         }
+         self.changed();
+@@ -2689,6 +2710,45 @@ impl RenderCommandEncoder {
+         // it keeps a buffer bound to a slot: the GPU reads them as the draw runs.
+         for buffer in [index_buffer, arguments].into_iter().flatten() {
+             building.keep(buffer);
++            building.record_manifest_buffer(BufferObject::object(buffer), Access::Read);
++        }
++        // OBS-3: unconditionally record all imported host-memory accesses & escape hatches for this draw.
++        if let Some(state) = &self.pipeline {
++            let draws = &state.inner.compiled.draws;
++            if draws.reads_unbound || draws.writes_unbound {
++                building.mark_manifest_incomplete(crate::obs3::MANIFEST_REASON_UNBOUND_ESCAPE);
++            }
++            for &(_, index) in &draws.bindings {
++                if let Some(buffer) = self.tables[VERTEX].buffer(index) {
++                    building.record_manifest_buffer(buffer, Access::Read);
++                }
++            }
++            for &(table, slot, access) in &draws.buffers {
++                if let Some(buffer) = self.tables[table].buffer(slot) {
++                    building.record_manifest_buffer(buffer, access);
++                }
++            }
++            for &(table, slot, access) in &draws.textures {
++                if let Some(texture) = self.tables[table].texture(slot) {
++                    building.record_manifest_texture(texture, access);
++                }
++            }
++        }
++        if commands {
++            building.mark_manifest_incomplete(crate::obs3::MANIFEST_REASON_DGC_OR_INDIRECT);
++        }
++        if !self.declared.heaps.is_empty() {
++            building.mark_manifest_incomplete(crate::obs3::MANIFEST_REASON_USE_HEAP);
++        }
++        if let Some((buffer, _)) = (self.factors.as_ref()).filter(|_| patches) {
++            building.record_manifest_buffer(BufferObject::object(&**buffer), Access::Read);
++        }
++        for (_, access, texture, _, import, _) in &self.declared.each {
++            if let Some(texture) = texture {
++                building.record_manifest_texture(TextureObject::object(&**texture), *access);
++            } else if import.is_some() {
++                building.record_manifest_range(*import, *access);
++            }
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2cdaeb6ab..f82203eac 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -333,6 +333,8 @@ pub(crate) struct Upload {
+     /// Its pair of timestamp queries, its start written as it began and its end as it ends
+     /// ([`times::begin_own`]); None where it runs untimed.
+     stamps: Option<times::Pair>,
++    manifest: crate::obs3::AccessManifest,
++    im_upload_bytes: u64,
+ }
+ 
+ /// A zero fill's buffer and its range of bytes.
+@@ -387,6 +389,8 @@ impl Upload {
+                 filled: Vec::new(),
+                 leading: None,
+                 stamps: times::begin_own(core, command),
++                manifest: crate::obs3::AccessManifest::default(),
++                im_upload_bytes: 0,
+             }),
+             Err(error) => {
+                 core.recorders.give_back(core, recorder);
+@@ -553,6 +557,8 @@ pub(crate) struct Staged {
+     pub(crate) waits: Vec<vk::SemaphoreSubmitInfo<'static>>,
+     pub(crate) command: Option<vk::CommandBufferSubmitInfo<'static>>,
+     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
++    pub(crate) manifest: crate::obs3::AccessManifest,
++    pub(crate) im_upload_bytes: u64,
+ }
+ 
+ /// One `VkSubmitInfo2` of a submission: the waits of its first segment, the commands of each of
+@@ -561,6 +567,8 @@ pub(crate) struct Info<'a> {
+     pub(crate) waits: &'a [vk::SemaphoreSubmitInfo<'static>],
+     pub(crate) commands: Vec<vk::CommandBufferSubmitInfo<'static>>,
+     pub(crate) signals: &'a [vk::SemaphoreSubmitInfo<'static>],
++    pub(crate) manifest: crate::obs3::AccessManifest,
++    pub(crate) im_upload_bytes: u64,
+ }
+ 
+ /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
+@@ -575,11 +583,15 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
+             Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
+                 last.commands.extend(staged.command);
+                 last.signals = &staged.signals;
++                last.manifest.merge(&staged.manifest);
++                last.im_upload_bytes = last.im_upload_bytes.saturating_add(staged.im_upload_bytes);
+             }
+             _ => infos.push(Info {
+                 waits: &staged.waits,
+                 commands: staged.command.into_iter().collect(),
+                 signals: &staged.signals,
++                manifest: staged.manifest.clone(),
++                im_upload_bytes: staged.im_upload_bytes,
+             }),
+         }
+     }
+@@ -925,6 +937,31 @@ impl Work {
+         upload.entries += 1;
+         upload.staging += staging;
+         for item in held {
++            match &item {
++                Held::Block(block) => {
++                    if let Some((mem, base, len)) = block.memory.host_import_memory() {
++                        upload.manifest.record(
++                            mem,
++                            base,
++                            base.saturating_add(len),
++                            base.saturating_add(len),
++                            crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE,
++                        );
++                    }
++                }
++                Held::Texture(image) => {
++                    if let Some((mem, start, end, mem_len)) = image.host_import_range() {
++                        upload.manifest.record(
++                            mem,
++                            start,
++                            end,
++                            mem_len,
++                            crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE,
++                        );
++                    }
++                }
++                _ => {}
++            }
+             if !upload.held.iter().any(|kept| kept.is(&item)) {
+                 upload.held.push(item);
+             }
+@@ -2218,6 +2255,8 @@ fn stage(segment: &Segment, watch: &mut Vec<Arc<EventInner>>) -> Staged {
+         command: segment
+             .command
+             .map(|command| vk::CommandBufferSubmitInfo::default().command_buffer(command)),
++        manifest: segment.manifest.clone(),
++        im_upload_bytes: segment.im_upload_bytes,
+         ..Staged::default()
+     };
+     for (event, value) in &segment.signals {
+@@ -2420,6 +2459,8 @@ impl Batch {
+     fn take(&mut self, taken: Vec<(usize, CopyIn)>) {
+         let part = |copy_in: &CopyIn| Staged {
+             command: Some(vk::CommandBufferSubmitInfo::default().command_buffer(copy_in.command)),
++            manifest: copy_in.manifest.clone(),
++            im_upload_bytes: copy_in.im_upload_bytes,
+             ..Staged::default()
+         };
+         let kept = put_ahead(&mut self.segments, &mut self.starts, taken, part);
+@@ -2579,11 +2620,15 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         // SAFETY: the upload's command buffer is recording, and only this thread has it; the
+         // command buffers of the submission hold each texture, which holds its buffer, until it
+         // retires, and each image is in its home layout, any move there recorded before.
+-        unsafe {
++        let im_upload = unsafe {
+             let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
+-            over::record_side(device, last.command, &copies, false, &core.counters);
+-            over::record_side(device, last.command, &overs, true, &core.counters);
+-        }
++            let _ = over::record_side(device, last.command, &copies, false, &core.counters);
++            last.manifest.record_over_copies(&copies, false);
++            let up = over::record_side(device, last.command, &overs, true, &core.counters);
++            last.manifest.record_over_copies(&overs, true);
++            up
++        };
++        last.im_upload_bytes = last.im_upload_bytes.saturating_add(im_upload);
+         (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
+         record::barrier(device, last.command, Reach::Host);
+         core.counters.count(Metric::Barriers);
+@@ -2621,6 +2666,8 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         0..0,
+         uploads.iter().map(|upload| Staged {
+             command: Some(vk::CommandBufferSubmitInfo::default().command_buffer(upload.command)),
++            manifest: upload.manifest.clone(),
++            im_upload_bytes: upload.im_upload_bytes,
+             ..Staged::default()
+         }),
+     );
+@@ -2651,6 +2698,8 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             waits: Vec::new(),
+             command: Some(vk::CommandBufferSubmitInfo::default().command_buffer(tail.command)),
+             signals: last.signals,
++            manifest: tail.manifest.clone(),
++            im_upload_bytes: tail.im_upload_bytes,
+         };
+         let last = Staged {
+             signals: Vec::new(),
+@@ -2700,13 +2749,55 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
+         for part in &parts {
+             let merged = infos(part);
++            if core.counters.phase1 {
++                for info in &merged {
++                    core.counters.record_im_submit(info.im_upload_bytes);
++                }
++            }
++            let send_manifest = core.counters.darwin_submit_manifest_enabled();
++            let manifest_entries: Vec<Vec<crate::obs3::VkDarwinSubmitAccessEntryUNIXNU>> =
++                if send_manifest {
++                    merged.iter().map(|info| info.manifest.to_vk_entries()).collect()
++                } else {
++                    Vec::new()
++                };
++            let manifest_structs: Vec<crate::obs3::VkDarwinSubmitAccessManifestUNIXNU> =
++                if send_manifest {
++                    merged
++                        .iter()
++                        .zip(&manifest_entries)
++                        .map(|(info, entries)| crate::obs3::VkDarwinSubmitAccessManifestUNIXNU {
++                            s_type: crate::obs3::VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU,
++                            p_next: std::ptr::null(),
++                            complete: u32::from(info.manifest.complete),
++                            incomplete_flags: info.manifest.reasons,
++                            entry_count: entries.len() as u32,
++                            reserved: 0,
++                            manifest_seq: core.counters.next_manifest_seq(),
++                            p_entries: if entries.is_empty() {
++                                std::ptr::null()
++                            } else {
++                                entries.as_ptr()
++                            },
++                        })
++                        .collect()
++                } else {
++                    Vec::new()
++                };
+             let infos: Vec<vk::SubmitInfo2<'_>> = merged
+                 .iter()
+-                .map(|info| {
+-                    vk::SubmitInfo2::default()
++                .enumerate()
++                .map(|(idx, info)| {
++                    let mut si = vk::SubmitInfo2::default()
+                         .wait_semaphore_infos(info.waits)
+                         .command_buffer_infos(&info.commands)
+-                        .signal_semaphore_infos(info.signals)
++                        .signal_semaphore_infos(info.signals);
++                    if send_manifest {
++                        si.p_next = (&manifest_structs[idx]
++                            as *const crate::obs3::VkDarwinSubmitAccessManifestUNIXNU)
++                            .cast();
++                    }
++                    si
+                 })
+                 .collect();
+             // Counted before the call: the work can complete, and a thread waiting on it go on to
+diff --git a/crates/metal2vulkan-runtime/src/tests/submit_infos.rs b/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
+index 1d2326789..8feb5be61 100644
+--- a/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
++++ b/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
+@@ -38,6 +38,7 @@ fn segments_share_a_submit_info_until_an_event_wait_or_signal() {
+         waits: waits.iter().map(|&w| semaphore(w, 1)).collect(),
+         command: raw.and_then(command),
+         signals: signals.iter().map(|&s| semaphore(s, 1)).collect(),
++            ..Staged::default()
+     };
+     // The upload, three command buffers, the third signalling event 7; then one waiting on event
+     // 8, one more, and the last with the progress semaphore (9).
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 91f65631b..17baee510 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -363,6 +363,8 @@ struct Named {
+     /// A place for each level and slice, in order.
+     places: Vec<BytesPlace>,
+     form: Form,
++    /// INV-IM sub-cause & attribution metadata when `form == Form::Copied(OverCause::ImageMemory)`.
++    im_meta: Option<crate::obs3::ImCopyMeta>,
+ }
+ 
+ impl Named {
+@@ -602,7 +604,7 @@ enum Under {
+     /// A heap texture's block, and the image's first byte there.
+     Heap { block: Arc<Block>, at: u64 },
+     /// The buffer a texture over a buffer lies over: its block, or its device copy.
+-    Buffer { _buffer: Buffer },
++    Buffer { buffer: Buffer },
+     /// A surface plane's image in place ([`Device::new_exported_surface`]): the opaque
+     /// handle's allocation it is bound in, or none for a dma-buf's plane on its own import; or
+     /// a Direct3D 11 texture's plane (`d3d11`, `Device::import_d3d11_surface`, on Windows).
+@@ -733,6 +735,30 @@ impl Zeroing {
+ }
+ 
+ impl Image {
++    /// If this image lies directly in an imported `HostMemory` block, returns
++    /// `(VkDeviceMemory, start, end, total_mem_len)`.
++    pub(crate) fn host_import_range(&self) -> Option<crate::obs3::ImportedRange> {
++        match self._under.as_ref()? {
++            Under::Buffer { buffer } => buffer.object().host_import_range(),
++            Under::Heap { block, at } => {
++                let (mem, base, block_len) = block.memory.host_import_memory()?;
++                let mem_end = base.saturating_add(block_len);
++                let start = base.saturating_add(*at);
++                let end = start.saturating_add(self.bytes).min(mem_end);
++                Some((mem, start, end, mem_end))
++            }
++            Under::Surface {
++                _block: Some(block),
++                ..
++            } => {
++                let (mem, base, block_len) = block.memory.host_import_memory()?;
++                let mem_end = base.saturating_add(block_len);
++                Some((mem, base, mem_end, mem_end))
++            }
++            Under::Surface { _block: None, .. } => None,
++        }
++    }
++
+     /// Adds the image to `planes` where it is a Direct3D 11 texture's plane
+     /// (`Device::import_d3d11_surface`, on Windows) not yet there: each submission that reaches
+     /// such an image hands it over at its start and its end ([`handed`](Self::handed)).
+@@ -1595,6 +1621,7 @@ impl Device {
+                     buffer: Arc::clone(bytes.object()),
+                     places: places.to_vec(),
+                     form: Form::Managed,
++                    im_meta: None,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+@@ -1613,6 +1640,7 @@ impl Device {
+                         Ok(_) => Form::InPlace,
+                         Err(cause) => Form::Copied(cause),
+                     },
++                    im_meta: None,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+@@ -1696,7 +1724,7 @@ impl Device {
+                     reach,
+                 };
+                 let under = Under::Buffer {
+-                    _buffer: buffer.clone(),
++                    buffer: buffer.clone(),
+                 };
+                 (bind, Some(under))
+             }
+@@ -1706,13 +1734,27 @@ impl Device {
+         let mut made = unsafe { make(core, &d, &shape, &plan, bind) };
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back.
+-        if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
+-            named.form = Form::Copied(*cause);
+-            (first, home) = (vk::ImageLayout::UNDEFINED, plan.home());
+-            block = None;
+-            acquired = None;
+-            // SAFETY: as above.
+-            made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
++        match (&made, &mut named) {
++            (Err(Unmade::Unfit(cause)), Some(named)) => {
++                named.form = Form::Copied(*cause);
++                named.im_meta = None;
++                (first, home) = (vk::ImageLayout::UNDEFINED, plan.home());
++                block = None;
++                acquired = None;
++                // SAFETY: as above.
++                made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
++            }
++            (Err(Unmade::UnfitIm(info)), Some(named)) => {
++                let meta = core.counters.record_im_create(*info);
++                named.form = Form::Copied(OverCause::ImageMemory);
++                named.im_meta = Some(meta);
++                (first, home) = (vk::ImageLayout::UNDEFINED, plan.home());
++                block = None;
++                acquired = None;
++                // SAFETY: as above.
++                made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
++            }
++            _ => {}
+         }
+         let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
+         // The import's range the image's memory is: its bytes from its place.
+@@ -3499,6 +3541,8 @@ enum Unmade {
+     /// The device's linear image of a texture over a buffer does not lie in the buffer's memory
+     /// as the texture's bytes do ([`Bind::InPlace`]): the cause its copies count under.
+     Unfit(OverCause),
++    /// `OverCause::ImageMemory` with INV-IM sub-cause & layout diagnostics.
++    UnfitIm(crate::obs3::ImDiagInfo),
+     Failed(Error),
+ }
+ 
+@@ -3514,7 +3558,7 @@ impl Unmade {
+     fn error(self, d: &TextureDescriptor) -> Error {
+         match self {
+             Unmade::Failed(error) => error,
+-            Unmade::Unfit(_) => Error::Unsupported(Gap::TextureOverBuffer {
++            Unmade::Unfit(_) | Unmade::UnfitIm(_) => Error::Unsupported(Gap::TextureOverBuffer {
+                 pixel_format: d.pixel_format,
+             }),
+         }
+@@ -3770,7 +3814,7 @@ impl Made {
+             memory,
+             base,
+             memory_type,
+-            handle: _,
++            handle,
+             explicit_modifier,
+             usage: _,
+             block_len,
+@@ -3787,8 +3831,10 @@ impl Made {
+             // SAFETY: the image is the device's, linear (or single-plane DRM_FORMAT_MOD_LINEAR),
+             // of one level and layer of a color format.
+             let layout = unsafe { device.get_image_subresource_layout(image, subresource) };
+-            let memory_fits = dedicated.requires_dedicated_allocation == vk::FALSE
+-                && bits & (1 << memory_type) != 0
++            let req_dedicated = dedicated.requires_dedicated_allocation != vk::FALSE;
++            let mem_type_ok = bits & (1 << memory_type) != 0;
++            let memory_fits = !req_dedicated
++                && mem_type_ok
+                 && at
+                     .checked_add(requirements.size)
+                     .is_some_and(|end| end <= block_len);
+@@ -3804,6 +3850,34 @@ impl Made {
+                 None
+             };
+             if let Some(cause) = unfit {
++                if cause == OverCause::ImageMemory {
++                    let subcause = crate::obs3::classify_im_subcause(
++                        req_dedicated,
++                        mem_type_ok,
++                        at,
++                        block_len,
++                        d.height,
++                        bytes_per_row,
++                        layout.size,
++                        requirements.size,
++                    );
++                    let imported = handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
++                    return Err(Unmade::UnfitIm(crate::obs3::ImDiagInfo {
++                        subcause,
++                        explicit_modifier,
++                        imported,
++                        width: d.width,
++                        height: d.height,
++                        bytes_per_row,
++                        at,
++                        block_len,
++                        layout_size: layout.size,
++                        req_size: requirements.size,
++                        alignment: requirements.alignment,
++                        vk_format: plan.format,
++                        usage: d.usage,
++                    }));
++                }
+                 return Err(Unmade::Unfit(cause));
+             }
+             (Backing::InBlock, memory, base + at)
+@@ -4382,6 +4456,32 @@ impl TextureInner {
+ }
+ 
+ impl TextureInner {
++    /// If GPU commands reach this texture directly in an imported `HostMemory` block (in-place
++    /// linear texture or texture buffer, NOT a pooled `Form::Copied` shadow image), returns the
++    /// `(VkDeviceMemory, start, end, total_mem_len)` range.
++    pub(crate) fn host_import_range(&self) -> Option<crate::obs3::ImportedRange> {
++        match &self.body {
++            Body::Texels(_) => {
++                let named = self.named.as_ref()?;
++                named.buffer.host_import_range()
++            }
++            Body::Image(image) => {
++                let range = image.host_import_range()?;
++                if let Some(named) = &self.named {
++                    if let Some(place) = named.places.first() {
++                        if let Some(tight) = named
++                            .buffer
++                            .host_import_subrange(place.offset, image.bytes)
++                        {
++                            return Some(tight);
++                        }
++                    }
++                }
++                Some(range)
++            }
++        }
++    }
++
+     /// The block of the heap its image lies in, where it is a heap's texture: the block a
+     /// `use_heap` declaration names.
+     pub(crate) fn heap_block(&self) -> Option<BlockId> {
+@@ -4847,6 +4947,7 @@ impl Texture {
+                 buffer: named.buffer.clone(),
+                 places: levels.clone().flat_map(level_places).collect(),
+                 form: named.form,
++                im_meta: named.im_meta,
+             }
+         });
+         let view = TextureInner {
+@@ -6128,6 +6229,13 @@ pub(crate) trait TextureObject {
+             + u64::from(d.width) * u64::from(unit.bytes);
+         let whole = named.buffer.span();
+         let image = inner.imaged();
++        let host_import = if device_copy.is_none() {
++            named
++                .buffer
++                .host_import_subrange(place.offset, end.saturating_sub(place.offset))
++        } else {
++            None
++        };
+         let copy = OverCopy {
+             image: image.image,
+             home: image.home,
+@@ -6152,6 +6260,8 @@ pub(crate) trait TextureObject {
+                 height: d.height,
+                 usage: d.usage,
+             },
++            host_import,
++            im_meta: named.im_meta,
+         };
+         Some((&named.buffer, copy))
+     }
+@@ -6580,6 +6690,7 @@ impl Device {
+                 bytes_per_image: 0,
+             }],
+             form: Form::InPlace,
++            im_meta: None,
+         };
+         let inner = TextureInner {
+             core: Arc::clone(core),
+@@ -6647,6 +6758,10 @@ pub(crate) struct OverCopy {
+     /// in too), and its pixel format, size and usage: the kind its copies name
+     /// ([`Counters::over_copy_kinds`]).
+     pub(crate) kind: OverCopyKind,
++    /// Backing imported `HostMemory` range if shaders/copies reach an imported host BO.
++    pub(crate) host_import: Option<crate::obs3::ImportedRange>,
++    /// INV-IM sub-cause & attribution metadata when `kind.cause == OverCause::ImageMemory`.
++    pub(crate) im_meta: Option<crate::obs3::ImCopyMeta>,
+ }
+ 
+ impl crate::kept::Handle for Texture {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index e8bd94e0d..1cf6a8994 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5972,9 +5972,12 @@ method	metal2vulkan-runtime::ComputePipelineState::thread_execution_width	pub fn
+ method	metal2vulkan-runtime::Counters::gauges	pub fn gauges(&self) -> Gauges
+ method	metal2vulkan-runtime::Counters::metrics	pub fn metrics(&self) -> Metrics
+ method	metal2vulkan-runtime::Counters::over_copy_kinds	pub fn over_copy_kinds(&self, from: usize) -> Vec<OverCopyKind>
++method	metal2vulkan-runtime::Counters::phase1_im_snapshot	pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]>
++method	metal2vulkan-runtime::Counters::phase1_im_top16	pub fn phase1_im_top16(&self) -> Vec<[u64; 16]>
+ method	metal2vulkan-runtime::Counters::phase1_pf_snapshot	pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]>
+ method	metal2vulkan-runtime::Counters::phase1_runtime_extras	pub fn phase1_runtime_extras(&self) -> [u64; 2]
+ method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&self) -> Option<[u64; 63]>
++method	metal2vulkan-runtime::Counters::set_darwin_submit_manifest	pub fn set_darwin_submit_manifest(&self, enabled: bool)
+ method	metal2vulkan-runtime::Counters::set_phase1_turnip_hooks	pub unsafe fn set_phase1_turnip_hooks(&self, set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>, set_submit_seq: Option<unsafe extern "C" fn(u64)>)
+ method	metal2vulkan-runtime::Counters::variant_makes	pub fn variant_makes(&self, from: u64) -> Vec<VariantMake>
+ method	metal2vulkan-runtime::DepthStencilState::descriptor	pub fn descriptor(&self) -> &DepthStencilDescriptor

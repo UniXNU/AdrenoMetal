@@ -3821,6 +3821,60 @@ pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_darwin_submit_manifest(
+    device: *const NmbDevice, enabled: bool,
+) -> bool {
+    guard(false, || {
+        get(device)?.0.counters().set_darwin_submit_manifest(enabled);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty im1 output".into());
+        }
+        let Some(im) = get(device)?.0.counters().phase1_im_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(im.len());
+        unsafe { std::ptr::copy_nonoverlapping(im.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_top16(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty im top16 output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_im_top16();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 16), 16); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_set_obs5_context(
     buffer: *const NmbCommandBuffer, scene_id: u32, frame_id: u32,
 ) {

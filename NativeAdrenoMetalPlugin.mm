@@ -369,6 +369,8 @@ static id deviceForPort(unsigned port) {
         if (phase1) setenv("SHENG_PHASE1_OBS", "1", 1); else unsetenv("SHENG_PHASE1_OBS");
         if (phase1 && bootArgSet("phase1-stamps=1")) setenv("SHENG_PHASE1_STAMPS", "1", 1);
         else unsetenv("SHENG_PHASE1_STAMPS");
+        if (phase1 && bootArgSet("phase1-sh=1")) setenv("SHENG_PHASE1_SH", "1", 1);
+        else unsetenv("SHENG_PHASE1_SH");
         // m2v-dyn-fb=0: disable OPT-B1 dynamic attachment feedback loop state, falling back
         // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
         if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);

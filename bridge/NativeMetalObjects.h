@@ -508,6 +508,9 @@ bool nmb_device_phase1_report(const NmbDevice *, uint64_t *out, uint32_t capacit
 bool nmb_device_phase1_pf_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 /* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
+bool nmb_device_set_darwin_submit_manifest(const NmbDevice *, bool enabled);
+bool nmb_device_phase1_im_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *out, uint32_t max_entries, uint32_t *out_entries);
 /* Set optional OBS-5 (scene_id, frame_id) correlation context on an open command buffer. */
 void nmb_command_buffer_set_obs5_context(const NmbCommandBuffer *, uint32_t scene_id, uint32_t frame_id);
 
