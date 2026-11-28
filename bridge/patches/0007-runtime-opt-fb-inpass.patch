@@ -154,7 +154,7 @@ index b35f200f7..d2c918c36 100644
              indirect,
              attachment_reads: capabilities.attachment_reads,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index cfe25467c..53ec067ae 100644
+index cfe25467c..e3062341d 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -473,6 +473,7 @@ struct BeganRender {
@@ -276,7 +276,7 @@ index cfe25467c..53ec067ae 100644
 +                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
 +            )];
 +        let dep = vk::DependencyInfo::default()
-+            .dependency_flags(vk::DependencyFlags::BY_REGION)
++            .dependency_flags(vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT)
 +            .memory_barriers(&memory);
 +        // SAFETY: `self.command` is inside open dynamic rendering with
 +        // `VK_KHR_dynamic_rendering_local_read` enabled; all stages are framebuffer-space with

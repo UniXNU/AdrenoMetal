@@ -1127,8 +1127,22 @@ static void waitForResource(id resource);
 @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
 - (void)countUse;
 @end
-// The render server counts the surfaces it textures in use while the textures live (countUse).
+// The render server counts the surfaces it uses in flight. By default (m2v-surface-use-cmdbuf=1)
+// counts follow in-flight NBCommandBuffer ownership (own: -> disown at actual GPU completion),
+// matching Apple AGXMetal so QuartzCore's cache evictor and CAImageQueue::did_display see
+// IOSurfaceIsInUse == 0 once GPU compositing retires. Setting m2v-surface-use-cmdbuf=0 reverts to
+// legacy NBTexture lifetime (countUse -> dealloc) for A/B comparison.
 static const bool gCountsSurfaceUse=nativeIsRenderServer();
+static bool surfaceUseCmdbufEnabled() {
+ static std::atomic<int> cached{-1};
+ int v=cached.load(std::memory_order_relaxed);
+ if(v<0) {
+  const char *env=getenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
+  v=(env && strcmp(env,"0")==0)?0:1;
+  cached.store(v,std::memory_order_relaxed);
+ }
+ return v!=0;
+}
 // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
 // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
 // unmap or reuse pages the GPU still reads or writes.
@@ -1432,7 +1446,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
  if(_parent || _parentHeap || _buffer)armPurgeAge();
 }
-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+- (void)countUse {if(surfaceUseCmdbufEnabled())return;if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
 - (NSUInteger)width {return _descriptor.width;}
@@ -3506,7 +3520,9 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
 }
 
 // Retain the surface's colour-space description and serialized-property hash with each sample.
-@implementation NBCommandBuffer
+@implementation NBCommandBuffer {
+ std::vector<IOSurfaceRef> _countedSurfaces;
+}
 - (void)setLabel:(NSString *)label {
  [super setLabel:label];
  if(gPhase1 && self.handle && label.length>=6) {
@@ -3540,6 +3556,14 @@ static char kUserDictionaryKey;
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
  if(_resourceOwners.count!=before) {
+  if(gCountsSurfaceUse && surfaceUseCmdbufEnabled() && [resource isKindOfClass:[NBTexture class]]) {
+   IOSurfaceRef s=((NBTexture *)resource).surface;
+   if(s) {
+    IOSurfaceIncrementUseCount(s);
+    CFRetain(s);
+    @synchronized(self){_countedSurfaces.push_back(s);}
+   }
+  }
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
   if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
  }
@@ -3548,6 +3572,9 @@ static char kUserDictionaryKey;
 - (void)disown {
  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
  [_resourceOwners removeAllObjects];
+ std::vector<IOSurfaceRef> releaseSurfaces;
+ @synchronized(self){releaseSurfaces.swap(_countedSurfaces);}
+ for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
 }
 - (void)watchTexture:(NBTexture *)texture {
  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;

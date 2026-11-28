@@ -384,6 +384,9 @@ static id deviceForPort(unsigned port) {
         // m2v-fb-inpass=1: enable OPT-FB-INPASS in-pass BY_REGION feedback barriers + lazy begin (default 0).
         if (bootArgSet("m2v-fb-inpass=1")) setenv("METAL2VULKAN_FB_INPASS", "1", 1);
         else unsetenv("METAL2VULKAN_FB_INPASS");
+        // m2v-surface-use-cmdbuf=0: revert render-server IOSurface use-count tracking to NBTexture lifetime (default 1 = in-flight command buffer lifetime, fixing C2 CAImageQueue deadlock).
+        if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
+        else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
         // tu-autotune=1..4: optional Turnip GMEM autotuner mode A/B override (default unset = bandwidth).
         if (bootArgSet("tu-autotune=1")) setenv("TU_AUTOTUNE", "profiled", 1);
         else if (bootArgSet("tu-autotune=2")) setenv("TU_AUTOTUNE", "profiled,tune_small", 1);
