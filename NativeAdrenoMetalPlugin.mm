@@ -22,6 +22,7 @@
 #include <ptrauth.h>
 #endif
 #include <unistd.h>
+#include <notify.h>
 #include <pwd.h>
 #include <fts.h>
 #include <mach/mach.h>
@@ -661,6 +662,15 @@ static id deviceForPort(unsigned port) {
         // The telemetry table with diag=1 (streamTelemetry); without it the thread does not exist.
         if (phase1) {
             atexit([] { native_bridge_metal_phase1_flush(); });
+            int tokDrag = 0, tokCc = 0;
+            notify_register_dispatch("com.unixnu.phase1.ws.corr.snap.drag", &tokDrag,
+                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
+                native_bridge_metal_phase1_snapshot_corr("drag");
+            });
+            notify_register_dispatch("com.unixnu.phase1.ws.corr.snap.cc", &tokCc,
+                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
+                native_bridge_metal_phase1_snapshot_corr("cc");
+            });
             pthread_t observer;
             if (pthread_create(&observer, &attributes, [](void *) -> void * {
                 pthread_setname_np("metal-phase1");

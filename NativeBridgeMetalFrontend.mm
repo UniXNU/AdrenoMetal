@@ -2064,7 +2064,10 @@ static void notified(void *context,uint64_t value);
  }
 }
 // A handle for another process needs a kernel-backed event this bridge does not have yet: refused, never a handle that could not work.
+static std::atomic<uint64_t> gSharedEventHandleCalls{0};
 - (MTLSharedEventHandle *)newSharedEventHandle {
+ const uint64_t hits=gSharedEventHandleCalls.fetch_add(1,std::memory_order_relaxed)+1;
+ if(gPhase1 && hits==1) os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 NBSharedEvent::newSharedEventHandle hit");
  if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (cross-process)");
  return nil;
 }
@@ -5699,8 +5702,27 @@ static unsigned threadCpuTop(ThreadCpu *top,unsigned max,uint64_t *totalUs,uint6
 // can never destroy mutex/buffers/paths before native_bridge_metal_phase1_flush() or the observer runs.
 static pthread_mutex_t gPhase1SampleMutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t gPhase1LastSeq = 0;
+static char gPhase1RootDir[PATH_MAX];
 static char gPhase1CorrPath[PATH_MAX];
+static bool gPhase1IsObs5 = false;
+static bool gPhase1SnappedDrag = false;
+static bool gPhase1SnappedCc = false;
 static uint8_t gPhase1CorrBuf[40 + 4096 * 88];
+using Phase1SnapshotFn = uint32_t (*)(uint64_t *, uint32_t);
+using Phase1CorrSnapshotFn = uint32_t (*)(void *, uint32_t, uint64_t *, uint64_t *);
+static Phase1SnapshotFn gPhase1SnapshotTu1 = nullptr;
+static Phase1SnapshotFn gPhase1SnapshotTu2 = nullptr;
+static Phase1CorrSnapshotFn gPhase1SnapshotCorr = nullptr;
+static void phase1ResolveTurnipLocked(void) {
+ if(!gPhase1SnapshotTu1 && gPhase1LoaderPath[0]) {
+  if(void *h=dlopen(gPhase1LoaderPath,RTLD_NOW|RTLD_NOLOAD)) {
+   gPhase1SnapshotTu1=(Phase1SnapshotFn)dlsym(h,"tu_darwin_phase1_obs_snapshot");
+   gPhase1SnapshotTu2=(Phase1SnapshotFn)dlsym(h,"tu_darwin_phase1_obs_v2_snapshot");
+   gPhase1SnapshotCorr=(Phase1CorrSnapshotFn)dlsym(h,"tu_darwin_phase1_corr_snapshot");
+   dlclose(h);
+  }
+ }
+}
 
 struct Phase1PthreadGuard {
  pthread_mutex_t *m;
@@ -5725,6 +5747,24 @@ static void writeAtomicFile(const char *path,const void *data,size_t bytes,mode_
  close(fd);
  if(done==bytes) rename(tmp,path);
  else unlink(tmp);
+}
+static void phase1WriteCorrSnapLocked(const char *tag, mode_t mode) {
+ if(!tag || !gPhase1RootDir[0] || gPhase1IsObs5) return;
+ bool *doneFlag = nullptr;
+ if(!strcmp(tag,"drag")) doneFlag=&gPhase1SnappedDrag;
+ else if(!strcmp(tag,"cc")) doneFlag=&gPhase1SnappedCc;
+ else return;
+ if(*doneFlag) return;
+ phase1ResolveTurnipLocked();
+ if(!gPhase1SnapshotCorr) return;
+ uint64_t totalW=0, dropped=0;
+ const uint32_t nbytes=gPhase1SnapshotCorr(gPhase1CorrBuf,(uint32_t)sizeof gPhase1CorrBuf,&totalW,&dropped);
+ if(nbytes<40) return;
+ char snapPath[PATH_MAX];
+ if(snprintf(snapPath,sizeof snapPath,"%s/phase1.ws.corr.%s.bin",gPhase1RootDir,tag)>=(int)sizeof snapPath) return;
+ writeAtomicFile(snapPath,gPhase1CorrBuf,nbytes,mode);
+ *doneFlag=true;
+ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 corr snapshot %{public}s (%u B, total=%llu)",snapPath,nbytes,(unsigned long long)totalW);
 }
 
 extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
@@ -5763,6 +5803,8 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    struct stat st={};
    if(!fstat(candidate,&st) && S_ISREG(st.st_mode) && st.st_nlink==1 && st.st_uid==geteuid() && !ftruncate(candidate,0)) {
     fd=candidate;
+    gPhase1IsObs5=isObs5;
+    snprintf(gPhase1RootDir,sizeof gPhase1RootDir,"%s",root.c_str());
     snprintf(gPhase1CorrPath,sizeof gPhase1CorrPath,"%s%s",root.c_str(),corrName.c_str());
     os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal phase1 file %{public}s",path.c_str());
     break;
@@ -5770,22 +5812,11 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    close(candidate);
   }
  }
- using Snapshot=uint32_t (*)(uint64_t *,uint32_t);
- using CorrSnapshot=uint32_t (*)(void *,uint32_t,uint64_t *,uint64_t *);
- static Snapshot snapshotTu1=nullptr, snapshotTu2=nullptr;
- static CorrSnapshot snapshotCorr=nullptr;
- if(!snapshotTu1 && gPhase1LoaderPath[0]) {
-  if(void *h=dlopen(gPhase1LoaderPath,RTLD_NOW|RTLD_NOLOAD)) {
-   snapshotTu1=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_snapshot");
-   snapshotTu2=(Snapshot)dlsym(h,"tu_darwin_phase1_obs_v2_snapshot");
-   snapshotCorr=(CorrSnapshot)dlsym(h,"tu_darwin_phase1_corr_snapshot");
-   dlclose(h);
-  }
- }
+ phase1ResolveTurnipLocked();
  uint64_t rt[97]={},tu[37]={},tu2[36]={},pf1[12]={};uint32_t written=0,pfWritten=0;
  const bool haveRt=nmb_device_phase1_report(gDevice,rt,97,&written) && written==97 && rt[0]==3;
- const bool haveTu=snapshotTu1 && snapshotTu1(tu,37)==37 && tu[0]==1;
- const bool haveTu2=snapshotTu2 && snapshotTu2(tu2,36)==36 && tu2[0]==2;
+ const bool haveTu=gPhase1SnapshotTu1 && gPhase1SnapshotTu1(tu,37)==37 && tu[0]==1;
+ const bool haveTu2=gPhase1SnapshotTu2 && gPhase1SnapshotTu2(tu2,36)==36 && tu2[0]==2;
  const bool havePf1=nmb_device_phase1_pf_report(gDevice,pf1,12,&pfWritten) && pfWritten==12 && pf1[0]==1;
  uint64_t views[]={rt[96],gSurfaceViewReadOnly.load(std::memory_order_relaxed),
   gSurfaceViewWritable.load(std::memory_order_relaxed),gSurfaceViewUnknown.load(std::memory_order_relaxed),
@@ -5816,10 +5847,16 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    if(n<=0)break;
    done+=(size_t)n;
   }
-  if(snapshotCorr && gPhase1CorrPath[0]) {
+  if(gPhase1SnapshotCorr && gPhase1CorrPath[0]) {
    uint64_t totalW=0, dropped=0;
-   const uint32_t nbytes=snapshotCorr(gPhase1CorrBuf,(uint32_t)sizeof gPhase1CorrBuf,&totalW,&dropped);
+   const uint32_t nbytes=gPhase1SnapshotCorr(gPhase1CorrBuf,(uint32_t)sizeof gPhase1CorrBuf,&totalW,&dropped);
    if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
+  }
+  if(!gPhase1IsObs5) {
+   if(!gPhase1SnappedDrag && access("/Users/Shared/unixnu-test/obs5/snap.drag",F_OK)==0)
+    phase1WriteCorrSnapLocked("drag",fileMode);
+   if(!gPhase1SnappedCc && access("/Users/Shared/unixnu-test/obs5/snap.cc",F_OK)==0)
+    phase1WriteCorrSnapLocked("cc",fileMode);
   }
   if(done==slotBytes)return;
  }
@@ -5832,6 +5869,15 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
 
 extern "C" __attribute__((visibility("default"))) void native_bridge_metal_phase1_flush(void) {
  native_bridge_metal_phase1_sample(0);
+}
+extern "C" void native_bridge_metal_phase1_snapshot_corr(const char *tag) {
+ if(!gPhase1 || !gDevice || !tag || !*tag) return;
+ if(!gPhase1RootDir[0]) native_bridge_metal_phase1_sample(0);
+ Phase1PthreadGuard lock(&gPhase1SampleMutex);
+ phase1WriteCorrSnapLocked(tag,0600);
+}
+extern "C" __attribute__((visibility("default"))) uint64_t native_bridge_metal_shared_event_handle_calls(void) {
+ return gSharedEventHandleCalls.load(std::memory_order_relaxed);
 }
 // The telemetry table the plugin streams to the kernel's log: newline-separated rows of at most 90 characters. The kernel keeps the
 // first 48 rows, so the rows come in the order of what a boot is read for: where the GPU memory is, what was compiled and what it

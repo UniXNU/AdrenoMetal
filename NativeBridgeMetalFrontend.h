@@ -28,6 +28,8 @@ void native_bridge_metal_note(const char *what);
 extern void (*native_bridge_metal_problem_hook)(const char *);
 void native_bridge_metal_phase1_sample(uint64_t sequence);
 void native_bridge_metal_phase1_flush(void) __attribute__((visibility("default")));
+void native_bridge_metal_phase1_snapshot_corr(const char *tag);
+uint64_t native_bridge_metal_shared_event_handle_calls(void) __attribute__((visibility("default")));
 size_t native_bridge_metal_telemetry(char *out, size_t size);
 // Structured cumulative artifact/driver-cache counters for offline qualification.
 struct NmbShaderCacheStats;
