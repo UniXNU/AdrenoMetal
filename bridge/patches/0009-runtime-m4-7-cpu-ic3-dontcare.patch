@@ -536,7 +536,7 @@ index 11f94c5ad..17f13ae9a 100644
              info = info.depth_attachment(depth);
          }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6abd4e5f4..6790a6b99 100644
+index 6abd4e5f4..962571276 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -87,7 +87,7 @@ use crate::alias;
@@ -1308,7 +1308,7 @@ index 6abd4e5f4..6790a6b99 100644
                      );
                  }
              }
-@@ -5835,3 +6211,125 @@ mod opt_fb_inpass_tests {
+@@ -5835,3 +6211,157 @@ mod opt_fb_inpass_tests {
          assert_eq!(snap[8], 0);
      }
  }
@@ -1374,11 +1374,43 @@ index 6abd4e5f4..6790a6b99 100644
 +        assert_eq!(ro.is_current_uploaded(), Some((8 | (1u64 << 63), false)));
 +        ro.mark_uploaded(8 | (1u64 << 63));
 +        assert_eq!(ro.is_current_uploaded(), Some((8 | (1u64 << 63), true)));
-+        // GPU write or alias invalidates uploaded seed.
++        // GPU write or replace_region invalidates uploaded seed AND bumps generation.
 +        ro.invalidate();
-+        assert_eq!(ro.is_current_uploaded(), Some((8 | (1u64 << 63), false)));
++        let (tag_after_inv, uploaded_after_inv) = ro.is_current_uploaded().expect("still valid");
++        assert!(!uploaded_after_inv);
++        assert_ne!(tag_after_inv, 8 | (1u64 << 63), "invalidate must bump 31-bit generation");
++        // Async submit ABA: stale mark_uploaded with pre-invalidation tag MUST be rejected!
++        ro.mark_uploaded(8 | (1u64 << 63));
++        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, false)));
++        // Setting same or new seed preserves bumped generation; fresh upload commits cleanly.
++        ro.set_seed(8);
++        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, false)));
++        ro.mark_uploaded(tag_after_inv);
++        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, true)));
 +
-+        // Writable/RT imported textures NEVER skip via seed.
++        // Writable/RT (including MTLTextureUsageUnknown normalized via usage_taken) NEVER skip via seed.
++        let mut unknown_desc = crate::TextureDescriptor::new(
++            crate::TextureType::Type2D,
++            crate::PixelFormat::BGRA8Unorm,
++            64,
++            64,
++        );
++        unknown_desc.usage = crate::TextureUsage::empty();
++        let resolved_unknown = crate::texture::usage_taken(&unknown_desc);
++        assert!(resolved_unknown.intersects(
++            crate::TextureUsage::RENDER_TARGET | crate::TextureUsage::SHADER_WRITE
++        ));
++        let mut ro_desc = crate::TextureDescriptor::new(
++            crate::TextureType::Type2D,
++            crate::PixelFormat::BGRA8Unorm,
++            64,
++            64,
++        );
++        ro_desc.usage = crate::TextureUsage::SHADER_READ;
++        let resolved_ro = crate::texture::usage_taken(&ro_desc);
++        assert!(!resolved_ro.intersects(
++            crate::TextureUsage::RENDER_TARGET | crate::TextureUsage::SHADER_WRITE
++        ));
 +        let rw = OverSeedState::new(false);
 +        rw.set_seed(42);
 +        rw.mark_uploaded(42 | (1u64 << 63));
@@ -1494,25 +1526,31 @@ index 4b8cb4fab..486b99f58 100644
          (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
          record::barrier(device, last.command, Reach::Host);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 3515c752a..409a95291 100644
+index 3515c752a..2d4d9d22b 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -210,6 +210,54 @@ pub struct Texture {
+@@ -210,6 +210,96 @@ pub struct Texture {
  }
  
  /// The texture itself: what a handle, a command buffer that uses it and a view of it hold.
 +/// M4.7 `METAL2VULKAN_OVER_SEED_SKIP=1`: tracks `IOSurfaceGetSeed()` coherence for read-only
 +/// imported host-memory `Over` shadow textures so unchanged textures skip redundant uploads.
++/// Layout of `current_seed` / `uploaded_seed`:
++///   bit 63     : valid flag (1 once `set_seed` has been called)
++///   bits 62..32: 31-bit invalidation generation (bumped by `invalidate()`, rejects async submit ABA)
++///   bits 31..0 : host `IOSurfaceGetSeed()` value
 +pub(crate) struct OverSeedState {
-+    /// `(seed as u64) | (1 << 63)` once set by the frontend (`0` = unset / no IOSurface seed).
 +    pub(crate) current_seed: std::sync::atomic::AtomicU64,
-+    /// Seed tag currently resident in the optimal shadow `VkImage` (`0` = not yet uploaded or invalidated).
 +    pub(crate) uploaded_seed: std::sync::atomic::AtomicU64,
 +    /// True only when this texture is an imported host-memory `Over` texture without RT/write usage.
 +    pub(crate) read_only_imported: bool,
 +}
 +
 +impl OverSeedState {
++    const VALID_BIT: u64 = 1u64 << 63;
++    const GEN_MASK: u64 = 0x7fff_ffffu64 << 32;
++    const SEED_MASK: u64 = 0xffff_ffffu64;
++
 +    pub(crate) fn new(read_only_imported: bool) -> Self {
 +        Self {
 +            current_seed: std::sync::atomic::AtomicU64::new(0),
@@ -1522,11 +1560,36 @@ index 3515c752a..409a95291 100644
 +    }
 +
 +    pub(crate) fn set_seed(&self, seed: u32) {
-+        self.current_seed
-+            .store((u64::from(seed)) | (1u64 << 63), Ordering::Release);
++        let mut cur = self.current_seed.load(Ordering::Acquire);
++        loop {
++            let next = Self::VALID_BIT | (cur & Self::GEN_MASK) | u64::from(seed);
++            match self.current_seed.compare_exchange_weak(
++                cur,
++                next,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => return,
++                Err(obs) => cur = obs,
++            }
++        }
 +    }
 +
 +    pub(crate) fn invalidate(&self) {
++        let mut cur = self.current_seed.load(Ordering::Acquire);
++        loop {
++            let next_gen = (((cur >> 32) & 0x7fff_ffffu64).wrapping_add(1)) & 0x7fff_ffffu64;
++            let next = (cur & (Self::VALID_BIT | Self::SEED_MASK)) | (next_gen << 32);
++            match self.current_seed.compare_exchange_weak(
++                cur,
++                next,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => break,
++                Err(obs) => cur = obs,
++            }
++        }
 +        self.uploaded_seed.store(0, Ordering::Release);
 +    }
 +
@@ -1535,7 +1598,7 @@ index 3515c752a..409a95291 100644
 +            return None;
 +        }
 +        let cur = self.current_seed.load(Ordering::Acquire);
-+        if cur == 0 {
++        if (cur & Self::VALID_BIT) == 0 {
 +            return None;
 +        }
 +        let up = self.uploaded_seed.load(Ordering::Acquire);
@@ -1543,8 +1606,19 @@ index 3515c752a..409a95291 100644
 +    }
 +
 +    pub(crate) fn mark_uploaded(&self, seed_tag: u64) {
-+        if self.read_only_imported && seed_tag != 0 {
++        if !self.read_only_imported || (seed_tag & Self::VALID_BIT) == 0 {
++            return;
++        }
++        if self.current_seed.load(Ordering::Acquire) == seed_tag {
 +            self.uploaded_seed.store(seed_tag, Ordering::Release);
++            if self.current_seed.load(Ordering::Acquire) != seed_tag {
++                let _ = self.uploaded_seed.compare_exchange(
++                    seed_tag,
++                    0,
++                    Ordering::AcqRel,
++                    Ordering::Relaxed,
++                );
++            }
 +        }
 +    }
 +}
@@ -1552,7 +1626,7 @@ index 3515c752a..409a95291 100644
  pub(crate) struct TextureInner {
      core: Arc<Core>,
      descriptor: TextureDescriptor,
-@@ -249,6 +297,10 @@ pub(crate) struct TextureInner {
+@@ -249,6 +339,10 @@ pub(crate) struct TextureInner {
      /// (`Texture::attachment`), kept until the texture is gone: at most its levels times its
      /// slices.
      attachments: Mutex<Vec<AttachmentView>>,
@@ -1563,7 +1637,7 @@ index 3515c752a..409a95291 100644
      /// Its view of its image's shadow, where a draw may read an attachment through it on a device
      /// without the attachment feedback loop (`crate::shadow`): the sampled view's own type,
      /// mapping and range, and the view once a draw read through it, which its second element
-@@ -1578,6 +1630,8 @@ impl Device {
+@@ -1578,6 +1672,8 @@ impl Device {
              view: None,
              emulation: plan.emulation,
              attachments: Mutex::new(Vec::new()),
@@ -1572,14 +1646,15 @@ index 3515c752a..409a95291 100644
              shadow: None,
              levels: Mutex::new(None),
          };
-@@ -1897,10 +1951,19 @@ impl Device {
+@@ -1897,10 +1993,20 @@ impl Device {
              id: core.ids.take(),
              heap: heap_id,
              place,
 +            over_seed: named.as_ref().and_then(|n| match &n.form {
 +                Form::Copied(_) if n.buffer.host_import_range().is_some() => {
-+                    let writable = descriptor.usage.contains(TextureUsage::RENDER_TARGET)
-+                        || descriptor.usage.contains(TextureUsage::SHADER_WRITE);
++                    let writable = usage.intersects(
++                        TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE,
++                    );
 +                    Some(Arc::new(OverSeedState::new(!writable)))
 +                }
 +                _ => None,
@@ -1592,7 +1667,16 @@ index 3515c752a..409a95291 100644
              shadow,
              levels: Mutex::new(None),
          };
-@@ -4541,6 +4604,13 @@ impl TextureInner {
+@@ -2913,7 +3019,7 @@ fn checked(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
+ 
+ /// The usage a descriptor takes: its own, and every usage for Metal's unknown usage, as Metal
+ /// takes it.
+-fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
++pub(crate) fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+     match d.usage.is_empty() {
+         true => {
+             TextureUsage::SHADER_READ
+@@ -4541,6 +4647,13 @@ impl TextureInner {
  }
  
  impl TextureInner {
@@ -1606,7 +1690,7 @@ index 3515c752a..409a95291 100644
      /// If GPU commands reach this texture directly in an imported `HostMemory` block (in-place
      /// linear texture or texture buffer, NOT a pooled `Form::Copied` shadow image), returns the
      /// `(VkDeviceMemory, start, end, total_mem_len)` range.
-@@ -5063,6 +5133,8 @@ impl Texture {
+@@ -5063,6 +5176,8 @@ impl Texture {
              }),
              emulation: plan.emulation,
              attachments: Mutex::new(Vec::new()),
@@ -1615,7 +1699,7 @@ index 3515c752a..409a95291 100644
              shadow,
              levels: Mutex::new(None),
          };
-@@ -5138,6 +5210,14 @@ impl Texture {
+@@ -5138,6 +5253,14 @@ impl Texture {
          TextureObject::descriptor(self)
      }
  
@@ -1630,7 +1714,17 @@ index 3515c752a..409a95291 100644
      /// No Metal counterpart: the static note of a read, sample or gather of its texels, where its
      /// own pixel format is block-compressed ([`PrecisionNote::CompressedTexelDecode`]: a texel is
      /// the device's decode of its blocks, where Metal interpolates with 6-bit weights); `None` for
-@@ -5866,13 +5946,34 @@ pub(crate) trait TextureObject {
+@@ -5213,6 +5336,9 @@ impl Texture {
+                     bytes.copy_to(from, host.add(to), len)
+                 }
+             }
++            if let Some(st) = inner.over_seed_state() {
++                st.invalidate();
++            }
+             let Some(buffer) = inner.over() else {
+                 return self.upload_region(region, level, slice);
+             };
+@@ -5866,13 +5992,34 @@ pub(crate) trait TextureObject {
                  }))
              }
          };
@@ -1670,7 +1764,7 @@ index 3515c752a..409a95291 100644
                  let core = &self.object().core;
                  let range = vk::ImageSubresourceRange {
                      aspect_mask: image.aspects,
-@@ -5908,7 +6009,14 @@ pub(crate) trait TextureObject {
+@@ -5908,7 +6055,14 @@ pub(crate) trait TextureObject {
                      layers,
                      view,
                  });
@@ -1685,7 +1779,7 @@ index 3515c752a..409a95291 100644
              }
          };
          Ok(Attachment {
-@@ -6805,6 +6913,8 @@ impl Device {
+@@ -6805,6 +6959,8 @@ impl Device {
              view: None,
              emulation: FormatEmulation::Direct,
              attachments: Mutex::new(Vec::new()),
@@ -1694,7 +1788,7 @@ index 3515c752a..409a95291 100644
              shadow: None,
              levels: Mutex::new(None),
          };
-@@ -7078,6 +7188,8 @@ impl Device {
+@@ -7078,6 +7234,8 @@ impl Device {
              view: None,
              emulation: plan.emulation,
              attachments: Mutex::new(Vec::new()),

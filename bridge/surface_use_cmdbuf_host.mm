@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 #include "../NativeBridgeMetalFrontend.h"
@@ -50,6 +51,7 @@ static std::atomic<uint64_t> gSeedUpdateCount{0};
 static std::atomic<uint32_t> gLastSeedSeen{0};
 static std::atomic<uint64_t> gSetBytesChecks{0};
 static std::atomic<uint64_t> gSetBytesBad{0};
+static std::atomic<uint32_t> gLastTagByTid[2]{{0}, {0}};
 static const char *gLastErr = "mock error";
 
 static bool completePendingAt(size_t idx) {
@@ -350,7 +352,11 @@ bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size
                 return false;
             }
         }
-        gSetBytesChecks.fetch_add(1, std::memory_order_relaxed);
+        if (length == 64 && index == 3) {
+            const uint32_t tid = (tag >= 100) ? 1u : 0u;
+            gLastTagByTid[tid].store(tag, std::memory_order_release);
+        }
+        gSetBytesChecks.fetch_add(1, std::memory_order_release);
     }
     return true;
 }
@@ -681,6 +687,105 @@ int main() {
             std::printf("PASS: M4.7 Test 5 (pool unique=%zu/100, inline setBytes=%llu/200 ok, seedUpdates=%llu)\n",
                         uniqueEncoders.size(), (unsigned long long)gSetBytesChecks.load(),
                         (unsigned long long)gSeedUpdateCount.load());
+        }
+
+        // =====================================================================
+        // M4.7 Test 6: Audit Fixes #1/#2/#4 — 2-producer concurrent MPSC encodeDrain ordering
+        //              + Blit & useResource: IOSurfaceGetSeed refresh
+        // =====================================================================
+        {
+            // 6a. Blit copyFromTexture: and useResource: MUST forward bumped IOSurfaceGetSeed
+            IOSurfaceRef s1 = makeSurface(), s2 = makeSurface();
+            CHECK(s1 && s2, "T6a makeSurfaces");
+            gSeedUpdateCount.store(0);
+            id<MTLTexture> t1 = [dev newTextureWithDescriptor:makeDesc() iosurface:s1 plane:0];
+            id<MTLTexture> t2 = [dev newTextureWithDescriptor:makeDesc() iosurface:s2 plane:0];
+            CHECK(t1 && t2 && gSeedUpdateCount.load() == 2, "T6a initial 2 surface seeds");
+
+            // Bump s1 -> blit copyFromTexture: must sync seed
+            IOSurfaceLock(s1, 0, nullptr);
+            *(uint32_t *)IOSurfaceGetBaseAddress(s1) = 0xAA55AA55u;
+            IOSurfaceUnlock(s1, 0, nullptr);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromTexture:t1 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                           sourceSize:MTLSizeMake(64,64,1) toTexture:t2 destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0,0,0)];
+                [blit endEncoding];
+                [cb commit];
+                CHECK(waitForPending(1), "T6a blit CB submitted");
+                CHECK(completePendingAt(0), "T6a blit CB completed");
+                [cb waitUntilCompleted];
+            }
+            CHECK(gSeedUpdateCount.load() == 3, "T6a BlitEncoder must sync bumped IOSurfaceGetSeed");
+
+            // Bump s2 -> useResource: must sync seed
+            IOSurfaceLock(s2, 0, nullptr);
+            *(uint32_t *)IOSurfaceGetBaseAddress(s2) = 0x55AA55AAu;
+            IOSurfaceUnlock(s2, 0, nullptr);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = t1;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc useResource:t2 usage:MTLResourceUsageRead];
+                [enc endEncoding];
+                [cb commit];
+                CHECK(waitForPending(1), "T6a useResource CB submitted");
+                CHECK(completePendingAt(0), "T6a useResource CB completed");
+                [cb waitUntilCompleted];
+            }
+            CHECK(gSeedUpdateCount.load() == 4, "T6a useResource: must sync bumped IOSurfaceGetSeed");
+
+            // 6b. Concurrent 2-producer MPSC encodeDrain ordering stress test (via enqueue -> encodeDrain)
+            std::atomic<uint64_t> totalDrains{0};
+            std::atomic<bool> failed{false};
+            gSetBytesChecks.store(0);
+            gSetBytesBad.store(0);
+            auto worker = [&](int tid) {
+                for (int i = 0; i < 60; ++i) {
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = (tid == 0) ? t1 : t2;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                        uint8_t payload[64];
+                        const uint8_t tag = (uint8_t)(tid * 100 + i + 1);
+                        for (size_t k = 0; k < sizeof payload; ++k) payload[k] = (uint8_t)(tag + k);
+                        [enc setFragmentBytes:payload length:sizeof payload atIndex:3];
+                        [enc endEncoding];
+                        // enqueue() calls encodeDrain(): MUST NOT return until THIS thread's exact tag ran!
+                        [cb enqueue];
+                        if (gLastTagByTid[tid].load(std::memory_order_acquire) != tag) {
+                            failed.store(true);
+                            return;
+                        }
+                        totalDrains.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            };
+            std::thread th0(worker, 0), th1(worker, 1);
+            th0.join(); th1.join();
+            CHECK(!failed.load(), "T6b MPSC encodeDrain returned prematurely before producer batch ran");
+            CHECK(gSetBytesBad.load() == 0, "T6b MPSC setBytes payload corruption");
+            CHECK(gSetBytesChecks.load() == 120 && totalDrains.load() == 120, "T6b expected all 120 MPSC drains");
+            // Flush any lingering uncommitted CBs from T6b
+            @autoreleasepool {
+                id<MTLCommandBuffer> fl = [q commandBuffer];
+                [fl commit];
+                CHECK(waitForPending(1), "T6b flush submitted");
+                CHECK(completePendingAt(0), "T6b flush completed");
+                [fl waitUntilCompleted];
+            }
+            for (int w = 0; w < 200 && (IOSurfaceIsInUse(s1) || IOSurfaceIsInUse(s2)); ++w) usleep(1000);
+            CHECK(!IOSurfaceIsInUse(s1) && !IOSurfaceIsInUse(s2), "T6 surfaces cleanly released");
+            CFRelease(s1); CFRelease(s2);
+            std::printf("PASS: M4.7 Test 6 (MPSC 2-producer 120/120 ordered drains + Blit/useResource seed sync)\n");
         }
 
         if (getenv("METAL2VULKAN_CPU_PROF") && strcmp(getenv("METAL2VULKAN_CPU_PROF"), "1") == 0) {

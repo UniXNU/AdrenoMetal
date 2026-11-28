@@ -1603,7 +1603,7 @@ NB_RESOURCE_SPI
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;[view countUse];}
+ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -2530,19 +2530,23 @@ public:
    __ulock_wake(kUnfairLock | kWakeAll | kWakeAllowNonOwner | kNoErrno, &owner_, 0);
  }
  void clear() { setOwner(0); }
- void wakeWaiters() {
-  if (waiters_.load(std::memory_order_seq_cst))
-   __ulock_wake(kUnfairLock | kWakeAll | kWakeAllowNonOwner | kNoErrno, &owner_, 0);
- }
  bool hasOwner() const { return owner_.load(std::memory_order_acquire) != 0; }
- template <typename Done> bool waitOnce(Done &&done) {
+ uint32_t owner() const { return owner_.load(std::memory_order_acquire); }
+ template <typename Done> bool waitOnce(Done &&done, uint32_t &failedOwner) {
   const uint32_t self = currentOwner();
   waiters_.fetch_add(1, std::memory_order_seq_cst);
   const uint32_t seen = owner_.load(std::memory_order_seq_cst);
   bool waited = false;
-  if (!done() && seen != 0 && seen != self) {
+  if (!done() && seen != 0 && seen != self && seen != failedOwner) {
    const int r = __ulock_wait(kUnfairLock | kNoErrno, &owner_, seen, 0);
-   if (r >= 0 || r == -EINTR || r == -EFAULT) waited = true;
+   if (r >= 0 || r == -EINTR) {
+    waited = true;
+   } else if (r == -EFAULT) {
+    (void)owner_.load(std::memory_order_relaxed);
+    waited = true;
+   } else {
+    failedOwner = seen;
+   }
   }
   waiters_.fetch_sub(1, std::memory_order_relaxed);
   return waited;
@@ -2879,6 +2883,7 @@ class EncodeBatch {
 public:
  uint64_t serial=0,enqueuedUs=0,enqueuedNs=0;
  size_t count=0;
+ std::atomic<bool> *drainSignal=nullptr;
  inline void pin(__unsafe_unretained id obj) {
   if(obj && obj!=lastPinned) {
    lastPinned=obj;
@@ -2929,7 +2934,7 @@ struct EncodeThread {
  m47_sync::ChangeWord drainChange;
  os_unfair_lock spareLock = OS_UNFAIR_LOCK_INIT;
  std::vector<EncodeBatch *> spare;
- std::atomic<uint64_t> queued{0}, done{0};
+ std::atomic<uint64_t> queued{0}, inFlight{0};
 };
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
@@ -2972,6 +2977,7 @@ static EncodeThread &encodeThread() {
     EncodeBatch *batch=t.queue.front();
     t.queue.pop();
     t.drainWord.setOwner(selfPort);
+    t.drainChange.changed();
     const uint32_t depth=(uint32_t)t.queue.size(),tasks=(uint32_t)batch->count;
     tEncodeBatchId=batch->serial;
     encodeAdoptReference();
@@ -2996,12 +3002,14 @@ static EncodeThread &encodeThread() {
     }
     const uint64_t finishedSerial=batch->serial;
     batchStage(finishedSerial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
+    std::atomic<bool> *sig=batch->drainSignal;
+    batch->drainSignal=nullptr;
     os_unfair_lock_lock(&t.spareLock);
     t.spare.push_back(batch);
     os_unfair_lock_unlock(&t.spareLock);
-    t.done.store(finishedSerial,std::memory_order_release);
-    if(!t.queue.peek()) t.drainWord.clear();
-    else t.drainWord.wakeWaiters();
+    t.inFlight.fetch_sub(1,std::memory_order_release);
+    if(sig) sig->store(true,std::memory_order_release);
+    t.drainWord.clear();
     t.drainChange.changed();
    }
    return nullptr;
@@ -3022,8 +3030,8 @@ static inline EncodeBatch *ensureBatch() {
  }
  return tBatch;
 }
-static void encodeFlush() {
- if(!tBatch || !tBatch->count)return;
+static void encodeFlush(bool force=false) {
+ if(!tBatch || (!tBatch->count && !force))return;
  const bool prof=cpuProfOn();
  const uint64_t t0=prof?cpuProfNowNs():0;
  EncodeThread &t=encodeThread();
@@ -3033,6 +3041,7 @@ static void encodeFlush() {
  batch->serial=serial;batch->enqueuedUs=queuedUs;
  batch->enqueuedNs=prof?cpuProfNowNs():0;
  const uint32_t tasks=(uint32_t)batch->count,depth=(uint32_t)t.queue.size();
+ t.inFlight.fetch_add(1,std::memory_order_acq_rel);
  t.queue.push(std::move(batch));
  batchStage(serial,1,queuedUs,tasks,depth);
  if(prof) {
@@ -3049,13 +3058,22 @@ template<class F> static void encodeLaterRaw(F &&work) {
 }
 static void encodeDrain() {
  if(!gEncodeThread || onEncodeQueue())return;
- encodeFlush();
  EncodeThread &t=encodeThread();
- const uint64_t target=t.queued.load(std::memory_order_acquire);
- auto isDone=[&]{return t.done.load(std::memory_order_acquire)>=target;};
+ if((!tBatch || !tBatch->count) && t.inFlight.load(std::memory_order_acquire)==0)return;
+ std::atomic<bool> drained{false};
+ EncodeBatch *b=ensureBatch();
+ b->drainSignal=&drained;
+ encodeFlush(true);
+ auto isDone=[&]{return drained.load(std::memory_order_acquire);};
+ uint32_t failedOwner=0;
  while(!isDone()) {
-  if(!t.drainWord.waitOnce(isDone))
-   t.drainChange.waitOnce([&]{return isDone() || t.drainWord.hasOwner();});
+  if(!t.drainWord.waitOnce(isDone,failedOwner)) {
+   t.drainChange.waitOnce([&]{
+    if(isDone())return true;
+    const uint32_t cur=t.drainWord.owner();
+    return cur!=0 && cur!=failedOwner;
+   });
+  }
  }
 }
 template<class F> struct TracedEncodeCall {
@@ -3095,6 +3113,18 @@ template<class F> static inline void encodeLaterPinned(__unsafe_unretained id ow
 }
 static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const char *what) {
  if(__builtin_expect(!ok,0))[enc check:false what:what];
+}
+static inline void syncSurfaceSeed(__unsafe_unretained NBEncoder *enc,__unsafe_unretained NBTexture *nt) {
+ if(!nt)return;
+ if(IOSurfaceRef surf=nt.surface) {
+  const uint32_t seed=IOSurfaceGetSeed(surf);
+  if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
+   nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
+   NmbTexture *tHandle=nt.handle;
+   encodeLaterPinned(enc,[tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},
+                     __func__,__LINE__,diagOn()?encodeCommandOf(enc):0);
+  }
+ }
 }
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
 static std::mutex gRuntimeHandleLock;
@@ -3196,8 +3226,13 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   [self.commandBuffer refuse:@"foreign or nil indirect resource"];return NO;
  }
  [self.commandBuffer own:resource];
- if([(id)resource isKindOfClass:[NBTexture class]] && ((NBTexture *)resource).surface)
-  [self.commandBuffer.surfaces addObject:resource];
+ if([(id)resource isKindOfClass:[NBTexture class]]) {
+  NBTexture *nt=(NBTexture *)resource;
+  if(nt.surface) {
+   [self.commandBuffer.surfaces addObject:resource];
+   syncSurfaceSeed(self,nt);
+  }
+ }
  return YES;
 }
 - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
@@ -3874,7 +3909,10 @@ static inline bool feDedupEnabled() {
   id o=objects[i];
   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
   [self.commandBuffer own:o];
-  if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
+  if([(NBTexture *)o surface]) {
+   [self.commandBuffer.surfaces addObject:o];
+   syncSurfaceSeed(self,(NBTexture *)o);
+  }
  }
  return true;
 }
