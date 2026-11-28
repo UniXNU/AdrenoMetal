@@ -548,10 +548,7 @@ pub extern "C" fn nmb_system_cache_verdict(accepted: bool, bytes: u64) {
 /// memory back when the system reports memory pressure: how many blocks went.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_release_kept_memory(device: *const NmbDevice) -> usize {
-    guard(0, || {
-        get(device)?;
-        Err("runtime-v2 frees idle allocations on its own 250 ms clock; no synchronous trim API".into())
-    })
+    guard(0, || Ok(get(device)?.0.release_kept_memory()))
 }
 
 /// Discard the device's resources that are Volatile or Empty and idle (NativeMetalPurge.rs): `cause` 0 for the system's memory

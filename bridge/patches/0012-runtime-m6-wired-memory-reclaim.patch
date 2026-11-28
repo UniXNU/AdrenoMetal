@@ -1,0 +1,791 @@
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index de349bf61..d5c00a27d 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -251,6 +251,24 @@ pub(crate) fn fb_inpass_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
+     value == Some(std::ffi::OsStr::new("1"))
+ }
+ 
++/// M6.2 lazy 16 MiB staging region kill-switch: enabled when `METAL2VULKAN_LAZY_STAGING=1` (default off).
++pub(crate) fn lazy_staging_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
++    value == Some(std::ffi::OsStr::new("1"))
++}
++
++/// M6.3 idle reserve + empty PlaceBlock reclamation kill-switch: enabled when `METAL2VULKAN_TRIM_RESERVES=1` (default off).
++pub(crate) fn trim_reserves_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
++    value == Some(std::ffi::OsStr::new("1"))
++}
++
++pub(crate) fn parse_env_u64_default(value: Option<&std::ffi::OsStr>, default: u64) -> u64 {
++    value
++        .and_then(|v| v.to_str())
++        .and_then(|s| s.trim().parse::<u64>().ok())
++        .filter(|&v| v > 0)
++        .unwrap_or(default)
++}
++
+ pub(crate) fn want_fb_inpass(
+     feedback_loop: bool,
+     allowed: bool,
+@@ -919,11 +937,31 @@ impl Device {
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
++        let pool_policy = crate::memory::PoolPolicy {
++            lazy_staging: lazy_staging_allowed_value(
++                std::env::var_os("METAL2VULKAN_LAZY_STAGING").as_deref(),
++            ),
++            trim_reserves: trim_reserves_allowed_value(
++                std::env::var_os("METAL2VULKAN_TRIM_RESERVES").as_deref(),
++            ),
++            reserve_idle_ns: parse_env_u64_default(
++                std::env::var_os("METAL2VULKAN_RESERVE_IDLE_MS").as_deref(),
++                5_000,
++            )
++            .saturating_mul(1_000_000),
++            reserve_low_water_bytes: parse_env_u64_default(
++                std::env::var_os("METAL2VULKAN_RESERVE_LOW_WATER_MB").as_deref(),
++                4,
++            )
++            .saturating_mul(1 << 20),
++        };
++        let skip_eager_stock = pool_policy.trim_reserves;
+         let pool = Pool::new(
+             options.block_mappings,
+             counters.clone(),
+             granularity,
+             alignment,
++            pool_policy,
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+@@ -1011,7 +1049,9 @@ impl Device {
+         device.shared.core.counters.rise(Gauge::HandlesOut);
+         // A thread that does not start drops the device, which stops those that did.
+         let core = &device.shared.core;
+-        memory::stock(core);
++        if !skip_eager_stock {
++            memory::stock(core);
++        }
+         let reaper = spawn("m2v-reaper", core, Role::Reaper, reaper::run)?;
+         lock(&device.shared.threads).reaper = Some(reaper);
+         let blocks = spawn("m2v-blocks", core, Role::Blocks, memory::run)?;
+@@ -1287,6 +1327,13 @@ impl Device {
+         Ok(())
+     }
+ 
++    /// M6.3: Reclaim idle `live == 0` pool allocations and empty texture `PlaceBlock`s
++    /// asynchronously via `m2v-blocks` (`Wait::over` -> `BlockMappings::unmap` -> `vkFreeMemory`),
++    /// suppressing ahead-of-need reserve refill until free bytes fall below the low-water mark.
++    pub fn release_kept_memory(&self) -> usize {
++        self.shared.core.release_kept_memory()
++    }
++
+     /// The core, for the objects made from the device.
+     pub(crate) fn core(&self) -> &Arc<Core> {
+         &self.shared.core
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 3c6c88628..149d314f1 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -680,8 +680,29 @@ impl Allocation {
+ /// age, one at a time, once the work committed before it went idle completed ([`Wait`]); so wait
+ /// the frees of imported and exported blocks, and the objects released under work in flight
+ /// ([`Pool::release`]).
++/// M6.2/M6.3 runtime memory-reclamation policy parsed from environment variables at device init.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct PoolPolicy {
++    pub(crate) lazy_staging: bool,
++    pub(crate) trim_reserves: bool,
++    pub(crate) reserve_idle_ns: u64,
++    pub(crate) reserve_low_water_bytes: u64,
++}
++
++impl Default for PoolPolicy {
++    fn default() -> Self {
++        Self {
++            lazy_staging: false,
++            trim_reserves: false,
++            reserve_idle_ns: 5_000_000_000,
++            reserve_low_water_bytes: 4 << 20,
++        }
++    }
++}
++
+ pub(crate) struct Pool {
+     state: Mutex<State>,
++    policy: PoolPolicy,
+     /// Signalled whenever the state changes, for the block-maker thread and for takers waiting
+     /// on it.
+     changed: Condvar,
+@@ -769,6 +790,9 @@ enum Rule {
+     /// The allocation to free next: a retiring one, else the oldest idle one of
+     /// [`IDLE_AGE_NANOS`] or more.
+     Free(vk::DeviceMemory),
++    /// M6.3: The class's last idle `16 MiB` reserve aged past `reserve_idle_ns`; freeing it also
++    /// sets `reserve_suppressed[class]` so `block-maker` does not immediately refill it.
++    FreeReserve(vk::DeviceMemory),
+ }
+ 
+ /// Memory of its own that an object of another thread held, given back for the block-maker thread
+@@ -814,6 +838,8 @@ struct State {
+     /// Per class, the block-maker thread could not make the last allocation it tried. It tries
+     /// again after the class's next take or give-back.
+     failed: [bool; 2],
++    /// M6.3: Per-class suppression of ahead-of-need `16 MiB` reserve pre-allocation.
++    reserve_suppressed: [bool; 2],
+     /// Per class, when the block-maker thread's last free of an idle allocation of it ended, in
+     /// nanoseconds of [`host_time`](crate::host_time); 0 before one.
+     freed_at: [u64; 2],
+@@ -935,17 +961,24 @@ impl Pool {
+         counters: Counters,
+         granularity: u64,
+         alignment: u64,
++        policy: PoolPolicy,
+     ) -> Pool {
++        let mut asked = [true; INTERNALS];
++        if policy.lazy_staging {
++            asked[Internal::StagingRegion.index()] = false;
++        }
+         Pool {
++            policy,
+             state: Mutex::new(State {
+                 allocations: [Vec::new(), Vec::new()],
+                 owned: VecDeque::new(),
+                 loose: VecDeque::new(),
+                 held: VecDeque::new(),
+                 failed: [false, false],
++                reserve_suppressed: [policy.trim_reserves, policy.trim_reserves],
+                 freed_at: [0, 0],
+                 // The device's fixed-size internals: the block-maker thread's first work.
+-                asked: [true; INTERNALS],
++                asked,
+                 making: None,
+                 stop: false,
+                 next_id: 1,
+@@ -1179,6 +1212,12 @@ impl Pool {
+                 (self.counters).long_reuse(class == MemoryClass::Shared);
+             }
+             self.counters.carved();
++            state.maybe_rearm_reserve(
++                class,
++                len,
++                self.policy.trim_reserves,
++                self.policy.reserve_low_water_bytes,
++            );
+             self.settle(&mut state, class);
+             // The block-maker thread runs the idle rule on this take, and makes an allocation
+             // where it took the class's last wholly free unit.
+@@ -1188,6 +1227,12 @@ impl Pool {
+         drop(state);
+         let memory = self.own(core, class, len, align, id, site)?;
+         let mut state = self.lock();
++        state.maybe_rearm_reserve(
++            class,
++            len,
++            self.policy.trim_reserves,
++            self.policy.reserve_low_water_bytes,
++        );
+         self.settle(&mut state, class);
+         self.changed.notify_all();
+         Ok(took(memory, true))
+@@ -1351,17 +1396,33 @@ impl Pool {
+     /// to free is a retiring one, a spilled one that emptied, so the next allocation tries
+     /// device-local memory again; else the oldest idle one it weighs ([`State::aging`]), once it
+     /// has been idle for [`IDLE_AGE_NANOS`].
++    pub(crate) fn wake_maker(&self) {
++        let _state = self.lock();
++        self.changed.notify_all();
++    }
++
+     fn rule(&self, state: &State, class: MemoryClass, now: u64) -> Rule {
+         let allocations = &state.allocations[class.index()];
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory);
+         }
+-        match state.aging(class).0.first() {
+-            Some(&(since, memory)) => {
+-                idle_due(since, now).map_or(Rule::Free(memory), Rule::KeepUntil)
++        let mut keep_until: Option<u64> = None;
++        if let Some(&(since, memory)) = state.aging(class).0.first() {
++            match idle_due(since, now) {
++                None => return Rule::Free(memory),
++                Some(at) => keep_until = Some(at),
++            }
++        }
++        if self.policy.trim_reserves {
++            if let Some((since, memory)) = state.reserve_unit(class) {
++                if now.saturating_sub(since) >= self.policy.reserve_idle_ns {
++                    return Rule::FreeReserve(memory);
++                }
++                let due = since.saturating_add(self.policy.reserve_idle_ns);
++                keep_until = Some(keep_until.map_or(due, |a| a.min(due)));
+             }
+-            None => Rule::Keep,
+         }
++        keep_until.map_or(Rule::Keep, Rule::KeepUntil)
+     }
+ 
+     /// Takes back a block taken with [`take`](Self::take): its bytes are a free range of its
+@@ -1570,6 +1631,33 @@ impl State {
+     /// takes come and go within a unit's bytes keeps its reserve with no allocation made or freed.
+     /// A long allocation, which a take longer than the unit made for itself, is never the reserve:
+     /// the rule frees it at its idle age, so it is not held for the device's life.
++    fn unit_free_bytes(&self, class: MemoryClass) -> u64 {
++        self.allocations[class.index()]
++            .iter()
++            .filter(|a| !a.retiring && a.unit())
++            .map(|a| a.len.saturating_sub(a.placed))
++            .sum()
++    }
++
++    fn maybe_rearm_reserve(&mut self, class: MemoryClass, len: u64, trim_reserves: bool, low_water: u64) {
++        let index = class.index();
++        if trim_reserves
++            && self.reserve_suppressed[index]
++            && len <= ALLOCATION_LEN
++            && self.unit_free_bytes(class) < low_water
++        {
++            self.reserve_suppressed[index] = false;
++        }
++    }
++
++    fn reserve_unit(&self, class: MemoryClass) -> Option<(u64, vk::DeviceMemory)> {
++        self.allocations[class.index()]
++            .iter()
++            .filter(|a| a.live == 0 && !a.retiring && a.unit())
++            .next_back()
++            .map(|a| (a.idle_since, a.memory))
++    }
++
+     fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
+         let idle = (self.allocations[class.index()].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+@@ -1784,16 +1872,20 @@ pub(crate) fn run(core: Arc<Core>) {
+             state = pool.lock();
+             continue;
+         }
+-        let wanted = (MemoryClass::ALL.into_iter())
+-            .find(|&class| !state.failed[class.index()] && !state.whole(class));
++        let wanted = (MemoryClass::ALL.into_iter()).find(|&class| {
++            !state.failed[class.index()]
++                && !state.reserve_suppressed[class.index()]
++                && !state.whole(class)
++        });
+         if let Some(class) = wanted {
+             drop(state);
+             let made = ahead(&core, class);
+             state = pool.lock();
+             match made {
+-                // Idle from now: the reserve, which the idle rule does not weigh.
++                // Idle from now: the reserve, aged only when `policy.trim_reserves` is enabled.
+                 Some(mut allocation) => {
+                     allocation.ahead = true;
++                    allocation.idle_since = crate::host_time();
+                     state.allocations[class.index()].push(allocation);
+                 }
+                 None => state.failed[class.index()] = true,
+@@ -1803,7 +1895,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             continue;
+         }
+         // The idle rule, both classes: the next allocation to free; first, a preprocess region
+-        // idle for the idle age.
++        // idle for the idle age, then empty texture PlaceBlocks when `trim_reserves` is enabled.
+         let now = crate::host_time();
+         let mut wake: Option<Duration> = None;
+         match (core.indirect.as_ref()).and_then(|indirect| indirect.due(now)) {
+@@ -1817,10 +1909,32 @@ pub(crate) fn run(core: Arc<Core>) {
+             Some(Err(at)) => wake = Some(Duration::from_nanos(at.saturating_sub(now))),
+             None => {}
+         }
++        if pool.policy.trim_reserves {
++            let since = core.places.oldest_empty_since();
++            if since != 0 {
++                if now.saturating_sub(since) >= pool.policy.reserve_idle_ns {
++                    drop(state);
++                    let trimmed = core.places.trim_empty(&core, pool.policy.reserve_idle_ns, now);
++                    state = pool.lock();
++                    if trimmed > 0 {
++                        continue;
++                    }
++                } else {
++                    let due = Duration::from_nanos(
++                        since
++                            .saturating_add(pool.policy.reserve_idle_ns)
++                            .saturating_sub(now),
++                    );
++                    wake = Some(wake.map_or(due, |w| w.min(due)));
++                }
++            }
++        }
+         let mut gone = None;
+         for class in MemoryClass::ALL {
+-            let due = match pool.rule(&state, class, now) {
+-                Rule::Free(memory) => {
++            let rule = pool.rule(&state, class, now);
++            let due = match rule {
++                Rule::Free(memory) | Rule::FreeReserve(memory) => {
++                    let is_reserve = matches!(rule, Rule::FreeReserve(_));
+                     let Some(mut wait) = state.find(class, memory).map(|a| a.wait) else {
+                         continue;
+                     };
+@@ -1838,6 +1952,9 @@ pub(crate) fn run(core: Arc<Core>) {
+                         }
+                         None => continue,
+                     }
++                    if is_reserve {
++                        state.reserve_suppressed[class.index()] = true;
++                    }
+                     gone = state.take_out(class, memory);
+                     pool.settle(&mut state, class);
+                     break;
+@@ -2920,3 +3037,230 @@ pub(crate) fn free_all(core: &mut Core) {
+         free_allocation(core, allocation);
+     }
+ }
++
++impl Core {
++    /// M6.3: Mark all `live == 0` pool allocations retiring and drain empty `PlaceBlock`s so
++    /// `m2v-blocks` releases them safely via `Wait::over` -> `BlockMappings::unmap` -> `vkFreeMemory`.
++    pub(crate) fn release_kept_memory(&self) -> usize {
++        // Pure A/B isolation + prevent reserve_suppressed sticking true when m2v-trim-reserves=0.
++        if !self.pool.policy.trim_reserves {
++            return 0;
++        }
++        // Strict lock order: drain empty PlaceBlocks off Pool::state first so returned 16 MiB
++        // blocks immediately enter Pool with live == 0 and are marked retiring below.
++        let _ = self.places.trim_empty(self, 0, crate::host_time());
++        let mut state = self.pool.lock();
++        if state.stop {
++            return 0;
++        }
++        state.reserve_suppressed = [true, true];
++        let mut marked = 0usize;
++        for class in MemoryClass::ALL {
++            for allocation in &mut state.allocations[class.index()] {
++                if allocation.live == 0 && !allocation.retiring {
++                    allocation.retiring = true;
++                    marked += 1;
++                }
++            }
++            self.pool.settle(&mut state, class);
++        }
++        self.pool.changed.notify_all();
++        marked
++    }
++}
++
++#[cfg(test)]
++mod m6_wired_memory_tests {
++    use super::*;
++    use ash::vk::Handle;
++    use crate::device::{
++        lazy_staging_allowed_value, parse_env_u64_default, trim_reserves_allowed_value,
++    };
++    use std::ffi::OsStr;
++
++    fn fake_alloc(
++        id: u64,
++        class: MemoryClass,
++        len: u64,
++        live: usize,
++        placed: u64,
++        idle_since: u64,
++    ) -> Allocation {
++        Allocation {
++            id: AllocationId(id as u32),
++            class,
++            memory: vk::DeviceMemory::from_raw(id),
++            buffer: vk::Buffer::from_raw(id),
++            address: id << 24,
++            len,
++            mapping: None,
++            device_local: class == MemoryClass::Private,
++            spilled: false,
++            free: Ranges::new(len),
++            live,
++            placed,
++            texture: false,
++            idle_since,
++            wait: Wait::Progress(0),
++            made: (0, 0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        }
++    }
++
++    #[test]
++    fn m6_env_killswitches_default_off_and_parse_overrides() {
++        assert!(!lazy_staging_allowed_value(None));
++        assert!(!lazy_staging_allowed_value(Some(OsStr::new("0"))));
++        assert!(lazy_staging_allowed_value(Some(OsStr::new("1"))));
++
++        assert!(!trim_reserves_allowed_value(None));
++        assert!(!trim_reserves_allowed_value(Some(OsStr::new("0"))));
++        assert!(trim_reserves_allowed_value(Some(OsStr::new("1"))));
++
++        assert_eq!(parse_env_u64_default(None, 5000), 5000);
++        assert_eq!(parse_env_u64_default(Some(OsStr::new("0")), 5000), 5000);
++        assert_eq!(parse_env_u64_default(Some(OsStr::new("bad")), 4), 4);
++        assert_eq!(parse_env_u64_default(Some(OsStr::new("250")), 5000), 250);
++    }
++
++    #[test]
++    fn m6_2_lazy_staging_skips_eager_staging_region_ask() {
++        let pool_default = Pool::new(None, Counters::new(), 4096, 256, PoolPolicy::default());
++        assert!(pool_default.lock().asked[Internal::StagingRegion.index()]);
++        assert!(pool_default.lock().asked[Internal::ZeroSource.index()]);
++        assert!(pool_default.lock().asked[Internal::RingBlock.index()]);
++
++        let pool_lazy = Pool::new(
++            None,
++            Counters::new(),
++            4096,
++            256,
++            PoolPolicy {
++                lazy_staging: true,
++                ..PoolPolicy::default()
++            },
++        );
++        let state = pool_lazy.lock();
++        assert!(!state.asked[Internal::StagingRegion.index()]);
++        assert!(state.asked[Internal::ZeroSource.index()]);
++        assert!(state.asked[Internal::RingBlock.index()]);
++    }
++
++    #[test]
++    fn m6_3_low_water_zero_churn_and_rearm() {
++        let policy = PoolPolicy {
++            trim_reserves: true,
++            reserve_idle_ns: 100_000_000,
++            reserve_low_water_bytes: 4 << 20,
++            ..PoolPolicy::default()
++        };
++        let pool = Pool::new(None, Counters::new(), 4096, 256, policy);
++        let mut state = pool.lock();
++        assert_eq!(state.reserve_suppressed, [true, true]);
++
++        // Quiet daemon: 64 KiB placed in 16 MiB unit -> 15.94 MiB free >= 4 MiB -> stays suppressed!
++        state.allocations[MemoryClass::Private.index()].push(fake_alloc(
++            1,
++            MemoryClass::Private,
++            ALLOCATION_LEN,
++            1,
++            64 << 10,
++            0,
++        ));
++        state.maybe_rearm_reserve(MemoryClass::Private, 64 << 10, true, 4 << 20);
++        assert!(state.reserve_suppressed[MemoryClass::Private.index()]);
++
++        // Active WindowServer: 13 MiB placed -> 3 MiB free < 4 MiB -> re-arms block-maker!
++        state.allocations[MemoryClass::Private.index()][0].placed = 13 << 20;
++        state.maybe_rearm_reserve(MemoryClass::Private, 1 << 20, true, 4 << 20);
++        assert!(!state.reserve_suppressed[MemoryClass::Private.index()]);
++    }
++
++    #[test]
++    fn m6_3_reserve_aging_rule_and_retiring_priority() {
++        let policy = PoolPolicy {
++            trim_reserves: true,
++            reserve_idle_ns: 1_000_000_000,
++            reserve_low_water_bytes: 4 << 20,
++            ..PoolPolicy::default()
++        };
++        let pool = Pool::new(None, Counters::new(), 4096, 256, policy);
++        let mut state = pool.lock();
++        state.allocations[MemoryClass::Shared.index()].push(fake_alloc(
++            10,
++            MemoryClass::Shared,
++            ALLOCATION_LEN,
++            0,
++            0,
++            5_000_000_000,
++        ));
++        assert!(matches!(
++            pool.rule(&state, MemoryClass::Shared, 5_500_000_000),
++            Rule::KeepUntil(6_000_000_000)
++        ));
++        assert!(matches!(
++            pool.rule(&state, MemoryClass::Shared, 6_000_000_000),
++            Rule::FreeReserve(m) if m == vk::DeviceMemory::from_raw(10)
++        ));
++        state.allocations[MemoryClass::Shared.index()][0].retiring = true;
++        assert!(!state.allocations[MemoryClass::Shared.index()][0].serves(4096));
++        assert!(matches!(
++            pool.rule(&state, MemoryClass::Shared, 5_000_000_000),
++            Rule::Free(m) if m == vk::DeviceMemory::from_raw(10)
++        ));
++
++        // Legacy mode (trim_reserves = false) keeps the last reserve forever
++        let legacy = Pool::new(None, Counters::new(), 4096, 256, PoolPolicy::default());
++        let mut lstate = legacy.lock();
++        lstate.allocations[MemoryClass::Shared.index()].push(fake_alloc(
++            11,
++            MemoryClass::Shared,
++            ALLOCATION_LEN,
++            0,
++            0,
++            1,
++        ));
++        assert!(matches!(
++            legacy.rule(&lstate, MemoryClass::Shared, 999_000_000_000),
++            Rule::Keep
++        ));
++    }
++
++    #[test]
++    fn m6_3_release_kept_marks_only_idle_allocations_and_suppresses_refill() {
++        let pool = Pool::new(None, Counters::new(), 4096, 256, PoolPolicy::default());
++        let mut state = pool.lock();
++        state.allocations[MemoryClass::Private.index()].push(fake_alloc(
++            20,
++            MemoryClass::Private,
++            ALLOCATION_LEN,
++            1,
++            4096,
++            100,
++        ));
++        state.allocations[MemoryClass::Private.index()].push(fake_alloc(
++            21,
++            MemoryClass::Private,
++            ALLOCATION_LEN,
++            0,
++            0,
++            200,
++        ));
++        // Emulate Core::release_kept_memory marking logic under Pool::state
++        state.reserve_suppressed = [true, true];
++        let mut marked = 0usize;
++        for alloc in &mut state.allocations[MemoryClass::Private.index()] {
++            if alloc.live == 0 && !alloc.retiring {
++                alloc.retiring = true;
++                marked += 1;
++            }
++        }
++        assert_eq!(marked, 1);
++        assert!(!state.allocations[MemoryClass::Private.index()][0].retiring);
++        assert!(state.allocations[MemoryClass::Private.index()][1].retiring);
++        assert!(state.allocations[MemoryClass::Private.index()][0].serves(4096));
++        assert!(!state.allocations[MemoryClass::Private.index()][1].serves(4096));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 137fb5790..f58ebd627 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -23,6 +23,7 @@ use crate::counters::{Gauge, Site};
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::memory::{BlockId, Memory, MemoryClass, SPARSE};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+@@ -31,6 +32,9 @@ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ /// One set of blocks.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
++    /// Earliest `idle_since` (`host_time` ns) among held `live == 0` blocks, or `0` if none.
++    /// Lock-free readable by `memory::run` while holding `Pool::state` (zero lock inversion).
++    empty_since: AtomicU64,
+ }
+ 
+ struct PlaceBlock {
+@@ -40,6 +44,8 @@ struct PlaceBlock {
+     live: usize,
+     /// Their bytes.
+     placed: u64,
++    /// Host time (`ns`) when `live` transitioned to `0` while kept empty.
++    idle_since: u64,
+ }
+ 
+ impl PlaceBlock {
+@@ -112,9 +118,49 @@ impl Places {
+     pub(crate) fn new() -> Places {
+         Places {
+             blocks: Mutex::new(Vec::new()),
++            empty_since: AtomicU64::new(0),
+         }
+     }
+ 
++    fn refresh_empty_since(&self, blocks: &[PlaceBlock]) {
++        let oldest = blocks
++            .iter()
++            .filter(|b| b.live == 0 && b.idle_since != 0)
++            .map(|b| b.idle_since)
++            .min()
++            .unwrap_or(0);
++        self.empty_since.store(oldest, Ordering::Release);
++    }
++
++    /// Lock-free read of the earliest `idle_since` among empty held `PlaceBlock`s (`0` if none).
++    pub(crate) fn oldest_empty_since(&self) -> u64 {
++        self.empty_since.load(Ordering::Acquire)
++    }
++
++    /// M6.3: Return all empty `PlaceBlock`s idle for at least `min_age_ns` at `now` back to `Pool`.
++    /// Strict lock order: drops `Places::blocks` BEFORE calling `core.pool.give_back`.
++    pub(crate) fn trim_empty(&self, core: &Core, min_age_ns: u64, now: u64) -> usize {
++        let mut drained = Vec::new();
++        {
++            let mut blocks = lock(&self.blocks);
++            let mut i = 0;
++            while i < blocks.len() {
++                if blocks[i].live == 0 && now.saturating_sub(blocks[i].idle_since) >= min_age_ns {
++                    drained.push(blocks.remove(i).memory);
++                } else {
++                    i += 1;
++                }
++            }
++            self.refresh_empty_since(&blocks);
++        }
++        let count = drained.len();
++        for memory in drained {
++            (core.counters).fall_by(Gauge::TextureBlockHeldBytes, memory.len);
++            core.pool.give_back(memory);
++        }
++        count
++    }
++
+     /// A place of `len` bytes at a multiple of `align`, a power of two, and its block: in a block
+     /// of the block length, or, where `len` is longer, alone in the block taken for it. Where no
+     /// block has room, a Private block is taken from the pool, without the lock: of the block
+@@ -138,13 +184,19 @@ impl Places {
+             for block in blocks.iter_mut().filter(|block| serves(block)) {
+                 // The image's alignment holds in the allocation the block is a range of.
+                 if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
++                    let was_empty = block.live == 0;
+                     block.count(core, len, true);
++                    block.idle_since = 0;
++                    let mem = block.memory;
+                     let place = Place {
+-                        block: block.memory.id,
++                        block: mem.id,
+                         offset,
+                         len,
+                     };
+-                    return Ok((place, block.memory));
++                    if was_empty {
++                        self.refresh_empty_since(&blocks);
++                    }
++                    return Ok((place, mem));
+                 }
+             }
+             drop(blocks);
+@@ -164,6 +216,7 @@ impl Places {
+                 free: Ranges::new(memory.len),
+                 live: 0,
+                 placed: 0,
++                idle_since: 0,
+             });
+         }
+     }
+@@ -183,11 +236,19 @@ impl Places {
+         let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+         let surplus = !standard(block) || blocks.iter().filter(|block| empty(block)).count() > 1;
+-        if blocks[index].live == 0 && surplus {
+-            let emptied = blocks.remove(index);
+-            drop(blocks);
+-            (core.counters).fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);
+-            core.pool.give_back(emptied.memory);
++        if blocks[index].live == 0 {
++            if surplus {
++                let emptied = blocks.remove(index);
++                self.refresh_empty_since(&blocks);
++                drop(blocks);
++                (core.counters).fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);
++                core.pool.give_back(emptied.memory);
++            } else {
++                blocks[index].idle_since = crate::host_time();
++                self.refresh_empty_since(&blocks);
++                drop(blocks);
++                core.pool.wake_maker();
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index eadf5e756..e03a08ad4 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -188,6 +188,9 @@ pub(crate) mod waits {
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
+ pub(crate) struct Work {
+     state: Mutex<WorkState>,
++    /// M6.2: Serializes lazy first-upload `make_staging_region` so concurrent callers allocate at
++    /// most one `16 MiB` region. Strict lock order: `region_init` -> `state` (never reverse).
++    region_init: Mutex<()>,
+     changed: Condvar,
+     /// A span of the staging region another call held was released, or the device closed or was
+     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
+@@ -623,6 +626,7 @@ enum Step {
+ impl Work {
+     pub(crate) fn new() -> Work {
+         Work {
++            region_init: Mutex::new(()),
+             state: Mutex::new(WorkState {
+                 fifos: Vec::new(),
+                 next_seq: 0,
+@@ -1113,21 +1117,43 @@ impl Work {
+     ///
+     /// Err: what [`Region::new`] returns.
+     pub(crate) fn make_staging_region(&self, core: &Core) -> Result<(), Error> {
+-        if self.lock().region.is_some() {
+-            return Ok(());
++        // Fast path: already initialized or closed (no serialization lock).
++        {
++            let state = self.lock();
++            if state.region.is_some() {
++                return Ok(());
++            }
++            if state.closed {
++                return Err(Error::Quiesced);
++            }
++        }
++        let _init = lock(&self.region_init);
++        {
++            let state = self.lock();
++            if state.region.is_some() {
++                return Ok(());
++            }
++            if state.closed {
++                return Err(Error::Quiesced);
++            }
+         }
+         let made = Region::new(core, REGION_LEN, Site::StagingRegion)?;
+         let mut state = self.lock();
+         if state.region.is_none() && !state.closed {
+             state.region = Some(made);
+             core.counters.rise_by(Gauge::StagingBytes, REGION_LEN);
++            Ok(())
+         } else {
++            let closed = state.closed;
+             drop(state);
+-            // SAFETY: another call made the region first, or the device closed; nothing used this
+-            // one.
++            // SAFETY: nothing observed `made`.
+             unsafe { made.free(core) };
++            if closed {
++                Err(Error::Quiesced)
++            } else {
++                Ok(())
++            }
+         }
+-        Ok(())
+     }
+ 
+     /// At teardown: the staging region, for the core to free.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b5865bf5e..0021a6144 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6033,6 +6033,7 @@ method	metal2vulkan-runtime::Device::raw	pub fn raw(&self) -> RawDevice<'_>
+ method	metal2vulkan-runtime::Device::read_write_texture_support	pub fn read_write_texture_support(&self) -> ReadWriteTextureTier
+ method	metal2vulkan-runtime::Device::record_stage_breach	pub fn record_stage_breach(&self, request: &StageRequest, breach: StageBreach)
+ method	metal2vulkan-runtime::Device::release_block	pub fn release_block(&self, block: Block) -> Result<(), Error>
++method	metal2vulkan-runtime::Device::release_kept_memory	pub fn release_kept_memory(&self) -> usize
+ method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
+ method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool

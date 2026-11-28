@@ -127,6 +127,19 @@ static bool bootArgSet(const char *key) {
     const size_t length = strlen(key);
     return at && (at[length] == 0 || at[length] == ' ');
 }
+static bool bootArgValue(const char *prefix, char *out, size_t outCap) {
+    if (!out || outCap < 2) return false;
+    char args[1100] = {};
+    size_t size = sizeof args - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
+    const char *at = bootArgToken(args, prefix);
+    if (!at) return false;
+    const char *val = at + strlen(prefix);
+    size_t n = 0;
+    while (val[n] && val[n] != ' ' && n + 1 < outCap) { out[n] = val[n]; ++n; }
+    out[n] = 0;
+    return n > 0;
+}
 // `site` is the slid address of that branch in the running QuartzCore; any other word there is left alone (0x6E41).
 [[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {
     uint32_t word = 0;
@@ -393,6 +406,22 @@ static id deviceForPort(unsigned port) {
         // m2v-surface-use-cmdbuf=0: revert render-server IOSurface use-count tracking to NBTexture lifetime (default 1 = in-flight command buffer lifetime, fixing C2 CAImageQueue deadlock).
         if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
         else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
+        // M6.2..M6.4 wired GPU memory reclamation kill-switches (all opt-in =0 by default for clean single-variable A/B).
+        if (bootArgSet("m2v-lazy-staging=1")) setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+        else unsetenv("METAL2VULKAN_LAZY_STAGING");
+        if (bootArgSet("m2v-trim-reserves=1")) setenv("METAL2VULKAN_TRIM_RESERVES", "1", 1);
+        else unsetenv("METAL2VULKAN_TRIM_RESERVES");
+        char m6Val[32] = {};
+        if (bootArgValue("m2v-reserve-idle-ms=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_IDLE_MS", m6Val, 1);
+        else unsetenv("METAL2VULKAN_RESERVE_IDLE_MS");
+        if (bootArgValue("m2v-reserve-low-water-mb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", m6Val, 1);
+        else unsetenv("METAL2VULKAN_RESERVE_LOW_WATER_MB");
+        if (bootArgSet("tu-bo-cache-trim=1")) setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+        if (bootArgValue("tu-bo-cache-max-bo-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", m6Val, 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+        if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_MAX_MB");
         // tu-autotune=1..4: optional Turnip GMEM autotuner mode A/B override (default unset = bandwidth).
         unsetenv("TU_AUTOTUNE_ALGO");
         unsetenv("TU_AUTOTUNE_FLAGS");

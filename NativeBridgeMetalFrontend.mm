@@ -1389,10 +1389,30 @@ extern "C" bool native_bridge_metal_purge_counts(uint64_t out[16]) {return gDevi
 // What a memory pressure event gives back: the surface imports held between frames, what the caller declared discardable (first,
 // so the blocks it empties go with the rest), then the runtime's parked objects and its spare and kept empty blocks (bridge patches
 // 0021 and 0034), as Metal's resource cache gives memory back. The bytes discarded.
+static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
+ const char *idleEnv=getenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+ if(!idleEnv || idleEnv[0]!='1' || idleEnv[1]!=0) return 0;
+ static dispatch_once_t once;
+ static uint64_t (*cacheTrim)(uint64_t);
+ dispatch_once(&once,^{
+  if(!gLoaderPath.empty()) {
+   if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))
+    cacheTrim=(uint64_t (*)(uint64_t))dlsym(turnip,"tu_darwin_bo_cache_trim");
+  }
+ });
+ return cacheTrim ? cacheTrim(maxAgeS) : 0;
+}
 extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
  trimHeldImports(true);
  const uint64_t discarded=native_bridge_metal_purge(0,0);
- if(gDevice)gPressureEvents[2]+=nmb_device_release_kept_memory(gDevice);
+ const size_t released=gDevice ? nmb_device_release_kept_memory(gDevice) : 0;
+ gPressureEvents[2]+=released;
+ trimTurnipBoCache(0);
+ if(released>0) {
+  // Follow-up trim after m2v-blocks finishes Wait::over -> vkFreeMemory asynchronously.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*(int64_t)NSEC_PER_MSEC),
+                 dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ trimTurnipBoCache(0); });
+ }
  return discarded;
 }
 // Pressure events are rare on a system whose GPU memory is wired (one warning in the five boots of run61's log archive, with 3.1 of
@@ -1405,7 +1425,15 @@ static void armPurgeAge() {
  const uint64_t age=nmb_purge_age_ms();
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(age/2)*(int64_t)NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
   armed.store(false);
-  native_bridge_metal_purge(1,age);
+  const uint64_t discarded=native_bridge_metal_purge(1,age);
+  if(discarded>0 && gDevice) {
+   const char *trimEnv=getenv("METAL2VULKAN_TRIM_RESERVES");
+   if(trimEnv && trimEnv[0]=='1' && trimEnv[1]==0) {
+    const size_t released=nmb_device_release_kept_memory(gDevice);
+    gPressureEvents[2]+=released;
+    trimTurnipBoCache(1);
+   }
+  }
   armPurgeAge();
  });
 }
