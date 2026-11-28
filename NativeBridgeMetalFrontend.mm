@@ -2544,7 +2544,7 @@ public:
    } else if (r == -EFAULT) {
     (void)owner_.load(std::memory_order_relaxed);
     waited = true;
-   } else {
+   } else if (r != -EAGAIN) {
     failedOwner = seen;
    }
   }
