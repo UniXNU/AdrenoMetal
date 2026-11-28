@@ -375,6 +375,9 @@ static id deviceForPort(unsigned port) {
         // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
         if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
         else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
+        // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
+        if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
+        else unsetenv("METAL2VULKAN_FE_DEDUP");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {

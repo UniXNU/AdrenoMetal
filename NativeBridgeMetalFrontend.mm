@@ -2837,12 +2837,29 @@ static uint64_t encodeCommandOf(id object) {
 }
 @end
 
+static inline bool feDedupEnabled() {
+ static int cached=-1;
+ if(cached<0) {
+  const char *v=getenv("METAL2VULKAN_FE_DEDUP");
+  cached=(v && strcmp(v,"0")==0)?0:1;
+ }
+ return cached!=0;
+}
+
 @interface NBRenderEncoder : NBEncoder {
  @public
  // The pass's target size, its current scissor (x0, y0, x1, y1; the whole target until set) and the bounding box of the scissors its
  // draws ran under (empty until a draw), for the SA row.
  uint32_t _targetW,_targetH,_scissor[4],_drawn[4];
  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
+ // OPT-FE Tier 1: native raster state (zero-init matches MTLCullModeNone=0,
+ // MTLWindingClockwise=0, MTLTriangleFillModeFill=0) and per-encoder state dedup cache.
+ uint64_t _cullMode,_frontFacingWinding,_triangleFillMode;
+ uint64_t _lastViewport1[6];
+ uint64_t _lastScissor1[4];
+ const void *_lastPipeline;
+ const void *_lastDepthStencil;
+ bool _hasViewport1,_hasScissor1,_hasPipeline,_hasDepthStencil;
 }
 @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
 @end
@@ -2877,8 +2894,11 @@ static uint64_t encodeCommandOf(id object) {
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(dumpRange().first)self.dumpPipeline=state;
- noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+ const void *ptr=(__bridge const void *)state;
+ if(feDedupEnabled() && _hasPipeline && _lastPipeline==ptr)return;
+ noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+ _hasPipeline=true;_lastPipeline=ptr;
  [self.commandBuffer own:state];
  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
 }
@@ -2919,46 +2939,78 @@ static uint64_t encodeCommandOf(id object) {
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(dumpRange().first)self.dumpDepth=state;
  if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
+ const void *ptr=(__bridge const void *)state;
+ if(feDedupEnabled() && _hasDepthStencil && _lastDepthStencil==ptr)return;
+ _hasDepthStencil=true;_lastDepthStencil=ptr;
+ if(state)[self.commandBuffer own:state];
  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
 }
 - (void)setViewport:(MTLViewport)v {
  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+ uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
  if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
+ memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
- std::vector<double> values;values.reserve(count*6);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{v[i].originX,v[i].originY,v[i].width,v[i].height,v[i].znear,v[i].zfar});
+ if(count==1){[self setViewport:v[0]];return;}
+ _hasViewport1=false;
+ std::array<double,16*6> values{};
+ for(NSUInteger i=0;i<count;i++) {
+  double *dst=values.data()+i*6;
+  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+ }
  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
+ if(count==1){[self setScissorRect:r[0]];return;}
+ _hasScissor1=false;
  [self noteScissor:r count:count];
- std::vector<uint64_t> values;values.reserve(count*4);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{r[i].x,r[i].y,r[i].width,r[i].height});
+ std::array<uint64_t,16*4> values{};
+ for(NSUInteger i=0;i<count;i++) {
+  uint64_t *dst=values.data()+i*4;
+  dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
+ }
  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
 }
 - (void)setScissorRect:(MTLScissorRect)r {
  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
- [self noteScissor:&r count:1];
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
  if(gDrawStats)[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(feDedupEnabled() && _hasScissor1 && memcmp(_lastScissor1,values.data(),sizeof _lastScissor1)==0)return;
+ [self noteScissor:&r count:1];
+ memcpy(_lastScissor1,values.data(),sizeof _lastScissor1);_hasScissor1=true;
  ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
 }
-// The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+// The runtime takes cull mode, winding and fill mode together; native ivars start zeroed matching Metal defaults.
 - (void)raster {
- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+ const uint64_t cull=_cullMode,winding=_frontFacingWinding,fill=_triangleFillMode;
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
-                                                 cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
+                                                 cull,winding,fill]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ ENCODE([self check:nmb_render_set_raster(self.handle,cull,winding,fill) what:"raster state"]);
 }
-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+- (void)setCullMode:(MTLCullMode)m {
+ const uint64_t v=(uint64_t)m;
+ if(feDedupEnabled() && v<=MTLCullModeBack && _cullMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ _cullMode=v;[self raster];
+}
+- (void)setFrontFacingWinding:(MTLWinding)w {
+ const uint64_t v=(uint64_t)w;
+ if(feDedupEnabled() && v<=MTLWindingCounterClockwise && _frontFacingWinding==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ _frontFacingWinding=v;[self raster];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {
+ const uint64_t v=(uint64_t)f;
+ if(feDedupEnabled() && v<=MTLTriangleFillModeLines && _triangleFillMode==v && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ _triangleFillMode=v;[self raster];
+}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }

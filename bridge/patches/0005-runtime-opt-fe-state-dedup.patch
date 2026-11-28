@@ -1,0 +1,170 @@
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -196,6 +196,17 @@
+ /// the stencil test. A setter marks its state only where the value it sets differs from the one
+ /// it replaces, and a draw records of the depth and stencil tests only the fields that differ from
+ /// the ones the encoder last recorded.
++/// OPT-FE Tier 1: value-equality deduplication for dynamic render state setters.
++/// Enabled by default; set `METAL2VULKAN_FE_DEDUP=0` (mapped from `m2v-fe-dedup=0`) to disable.
++fn fe_dedup_allowed_value(val: Option<&std::ffi::OsStr>) -> bool {
++    val != Some(std::ffi::OsStr::new("0"))
++}
++
++fn fe_dedup_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| fe_dedup_allowed_value(std::env::var_os("METAL2VULKAN_FE_DEDUP").as_deref()))
++}
++
+ const VIEWPORT: u32 = 1;
+ const CULL: u32 = 2;
+ const FRONT: u32 = 4;
+@@ -1308,6 +1319,16 @@
+         Ok(())
+     }
+ 
++    #[inline]
++    fn viewport_bits_eq(a: Viewport, b: Viewport) -> bool {
++        a.origin_x.to_bits() == b.origin_x.to_bits()
++            && a.origin_y.to_bits() == b.origin_y.to_bits()
++            && a.width.to_bits() == b.width.to_bits()
++            && a.height.to_bits() == b.height.to_bits()
++            && a.znear.to_bits() == b.znear.to_bits()
++            && a.zfar.to_bits() == b.zfar.to_bits()
++    }
++
+     /// `setViewport:`. Metal's default covers Metal's render area with the depth range `[0, 1]`. A
+     /// viewport of no width or height draws nothing, as Metal's; so does one whose origin's x is
+     /// NaN, as plain Metal draws nothing through it. A negative height flips the draw, as Metal's.
+@@ -1317,6 +1338,9 @@
+     /// the device's `maxViewportDimensions` and `viewportBoundsRange`.
+     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error> {
+         let v = self.checked(viewport)?;
++        if fe_dedup_enabled() && self.viewport_count == 1 && Self::viewport_bits_eq(self.viewports[0], v) {
++            return Ok(());
++        }
+         self.viewports[0] = v;
+         self.viewports_set(1);
+         Ok(())
+@@ -1384,19 +1408,29 @@
+     /// which Metal's validation stops, is cut to it, as plain Metal cuts it; the pass's load and
+     /// store reach past it to 32-pixel rounding (`RenderPassDescriptor::render_target_width`).
+     pub fn set_scissor_rect(&mut self, rect: ScissorRect) {
+-        self.scissors[0] = self.cut(rect);
++        let cut = self.cut(rect);
++        if fe_dedup_enabled() && self.scissor_count == 1 && self.scissors[0] == cut {
++            return;
++        }
++        self.scissors[0] = cut;
+         self.scissor_count = 1;
+         self.dirty |= VIEWPORT;
+     }
+ 
+     /// `setCullMode:`. Metal's default culls nothing.
+     pub fn set_cull_mode(&mut self, mode: CullMode) {
++        if fe_dedup_enabled() && self.cull_mode == mode {
++            return;
++        }
+         self.cull_mode = mode;
+         self.dirty |= CULL;
+     }
+ 
+     /// `setFrontFacingWinding:`. Metal's default is clockwise.
+     pub fn set_front_facing_winding(&mut self, winding: Winding) {
++        if fe_dedup_enabled() && self.winding == winding {
++            return;
++        }
+         self.winding = winding;
+         self.dirty |= FRONT;
+     }
+@@ -1511,7 +1545,7 @@
+     /// header declares; the encoder's mode is unchanged.
+     pub fn set_triangle_fill_mode(&mut self, mode: TriangleFillMode) -> Result<(), Error> {
+         let profile = self.core.translator.profile();
+-        self.raster.lines = match (mode, state::polygon_mode(mode, profile)) {
++        let lines = match (mode, state::polygon_mode(mode, profile)) {
+             (TriangleFillMode::Fill, _) => false,
+             (TriangleFillMode::Lines, Ok(_)) => true,
+             _ => {
+@@ -1520,6 +1554,10 @@
+                 }))
+             }
+         };
++        if fe_dedup_enabled() && self.raster.lines == lines {
++            return Ok(());
++        }
++        self.raster.lines = lines;
+         Ok(())
+     }
+ 
+@@ -1698,6 +1736,15 @@
+         for (at, viewport) in checked.iter_mut().zip(viewports) {
+             *at = self.checked(*viewport)?;
+         }
++        if fe_dedup_enabled()
++            && self.viewport_count == viewports.len()
++            && self.viewports[..viewports.len()]
++                .iter()
++                .zip(&checked[..viewports.len()])
++                .all(|(a, b)| Self::viewport_bits_eq(*a, *b))
++        {
++            return Ok(());
++        }
+         self.viewports = checked;
+         self.viewports_set(viewports.len());
+         Ok(())
+@@ -1714,9 +1761,17 @@
+                 kind: DrawKind::Viewports,
+             }));
+         }
++        let mut cut = self.scissors;
+         for (at, rect) in rects.iter().enumerate() {
+-            self.scissors[at] = self.cut(*rect);
+-        }
++            cut[at] = self.cut(*rect);
++        }
++        if fe_dedup_enabled()
++            && self.scissor_count == rects.len()
++            && self.scissors[..rects.len()] == cut[..rects.len()]
++        {
++            return Ok(());
++        }
++        self.scissors = cut;
+         self.scissor_count = rects.len();
+         self.dirty |= VIEWPORT;
+         Ok(())
+@@ -4247,3 +4302,34 @@
+         axis(v.origin_y, v.height, extent[1]),
+     ]
+ }
++
++#[cfg(test)]
++mod opt_fe_tests {
++    use super::*;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn fe_dedup_env_parsing() {
++        assert!(fe_dedup_allowed_value(None));
++        assert!(fe_dedup_allowed_value(Some(OsStr::new("1"))));
++        assert!(fe_dedup_allowed_value(Some(OsStr::new(""))));
++        assert!(!fe_dedup_allowed_value(Some(OsStr::new("0"))));
++    }
++
++    #[test]
++    fn viewport_bits_distinguish_signed_zero_and_values() {
++        let a = Viewport {
++            origin_x: 0.0,
++            origin_y: 0.0,
++            width: 100.0,
++            height: 200.0,
++            znear: 0.0,
++            zfar: 1.0,
++        };
++        let b = Viewport { origin_x: -0.0, ..a };
++        let c = Viewport { width: 101.0, ..a };
++        assert!(RenderCommandEncoder::viewport_bits_eq(a, a));
++        assert!(!RenderCommandEncoder::viewport_bits_eq(a, b));
++        assert!(!RenderCommandEncoder::viewport_bits_eq(a, c));
++    }
++}

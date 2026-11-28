@@ -3590,8 +3590,11 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid viewport array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 6) };
-        let viewports: Vec<_> = v.chunks_exact(6).map(|v| Viewport { origin_x:v[0], origin_y:v[1], width:v[2], height:v[3], znear:v[4], zfar:v[5] }).collect();
-        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
+        let mut viewports = [Viewport { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 1.0 }; 16];
+        for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
+            *dst = Viewport { origin_x: chunk[0], origin_y: chunk[1], width: chunk[2], height: chunk[3], znear: chunk[4], zfar: chunk[5] };
+        }
+        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
         Ok(true)
     })
 }
@@ -3600,8 +3603,11 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid scissor array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 4) };
-        let rects = v.chunks_exact(4).map(scissor).collect::<Result<Vec<_>, _>>()?;
-        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissor rectangles"))?;
+        let mut rects = [ScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
+            *dst = scissor(chunk)?;
+        }
+        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
         Ok(true)
     })
 }
