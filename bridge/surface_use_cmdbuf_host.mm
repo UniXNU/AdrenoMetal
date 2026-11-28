@@ -92,6 +92,8 @@ bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *, uint32_t, uint32_
 bool nmb_device_phase1_ic3_detail(const NmbDevice *, uint64_t *, uint32_t, uint32_t *w) { if (w) *w = 0; return false; }
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*)(const void *), void (*)(uint64_t)) { return true; }
 bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*)(void *, uint32_t, bool, bool)) { return true; }
+bool nmb_device_set_turnip_surface_gen_hook(const NmbDevice *, uint64_t (*)(uint64_t)) { return true; }
+bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn, const void *) { return true; }
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
     if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
     if (w) *w = (out && cap >= 6) ? 6 : 0;

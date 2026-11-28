@@ -43,6 +43,11 @@ static std::atomic<uint32_t> gWaitCalls{0};
 static std::atomic<uint32_t> gWaitScheduledCalls{0};
 static std::atomic<uint32_t> gPassResolveTexNonNull{0};
 static std::atomic<uint32_t> gMissingCalls{0};
+static std::atomic<uint32_t> gSeedSourceRegistrations{0};
+static NmbSurfaceSeedFn gLastSeedFn = nullptr;
+static const void *gLastSeedCtx = nullptr;
+static std::atomic<uint32_t> gReplaceCalls{0};
+static std::atomic<uint32_t> gSeedDuringReplace{0};
 static const char *gLastErr = "mock error";
 
 static void onMissing(const char *cls, const char *sel) {
@@ -79,6 +84,13 @@ bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *, uint32_t, uint32_
 bool nmb_device_phase1_ic3_detail(const NmbDevice *, uint64_t *, uint32_t, uint32_t *w) { if (w) *w = 0; return false; }
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*)(const void *), void (*)(uint64_t)) { return true; }
 bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*)(void *, uint32_t, bool, bool)) { return true; }
+bool nmb_device_set_turnip_surface_gen_hook(const NmbDevice *, uint64_t (*)(uint64_t)) { return true; }
+bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn fn, const void *ctx) {
+    gSeedSourceRegistrations.fetch_add(1);
+    gLastSeedFn = fn;
+    gLastSeedCtx = ctx;
+    return true;
+}
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
     if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
     if (w) *w = (out && cap >= 6) ? 6 : 0;
@@ -287,7 +299,11 @@ int32_t nmb_function_attribute_count(const NmbFunction *) { return 0; }
 size_t nmb_function_attribute_at(const NmbFunction *, uint32_t, char *, size_t, uint64_t[5]) { return 0; }
 bool nmb_render_set_viewports(NmbEncoder *, const double *, size_t) { return true; }
 bool nmb_render_set_scissors(NmbEncoder *, const uint64_t *, size_t) { return true; }
-bool nmb_texture_replace(NmbTexture *, const uint64_t[6], uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint64_t) { return true; }
+bool nmb_texture_replace(NmbTexture *, const uint64_t[6], uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint64_t) {
+    gReplaceCalls.fetch_add(1);
+    if (gLastSeedFn && gLastSeedCtx) gSeedDuringReplace.store(gLastSeedFn(gLastSeedCtx));
+    return true;
+}
 bool nmb_texture_get_bytes(const NmbTexture *, void *, uint64_t, uint64_t, uint64_t, const uint64_t[6], uint64_t, uint64_t) { return true; }
 NmbLibrary *nmb_library_new(NmbDevice *, const void *, size_t, bool) { return nullptr; }
 void nmb_library_release(NmbLibrary *) {}
@@ -575,6 +591,44 @@ int main() {
         CHECK(afterDealloc == nil, "stale handle returns nil after owner dealloc");
         CHECK(gMissingCalls.load() == 1, "stale/foreign handle logs gMissing once");
         staleHandle = nil;
+
+        // 6. P0-B1: surfaceBuffer registers live IOSurfaceGetSeed callback (raw no-copy does NOT),
+        // and [NBTexture replaceRegion:] bumps kernel-global IOSurfaceGetSeed() strictly AFTER nmb_texture_replace().
+        {
+            const uint32_t regsBefore = gSeedSourceRegistrations.load();
+            void *rawPages = nullptr;
+            CHECK(posix_memalign(&rawPages, 4096, 4096) == 0 && rawPages != nullptr, "alloc raw pages");
+            id<MTLBuffer> rawBuf = [dev newBufferWithBytesNoCopy:rawPages length:4096 options:MTLResourceStorageModeShared deallocator:^(void *p, NSUInteger){ free(p); }];
+            CHECK(rawBuf != nil, "raw no-copy buffer");
+            CHECK(gSeedSourceRegistrations.load() == regsBefore, "non-IOSurface no-copy buffer must NOT register seed source");
+
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+            });
+            auto *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+            sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            id<MTLTexture> surfTex = [dev newTextureWithDescriptor:sd iosurface:surf plane:0];
+            CHECK(surfTex != nil, "P0-B1 IOSurface texture");
+            CHECK(gSeedSourceRegistrations.load() == regsBefore + 1 && gLastSeedFn != nullptr && gLastSeedCtx != nullptr,
+                  "IOSurface buffer registered live seed callback");
+            const uint32_t seedBefore = IOSurfaceGetSeed(surf);
+            CHECK(gLastSeedFn(gLastSeedCtx) == seedBefore, "live seed callback returns exact IOSurfaceGetSeed");
+
+            uint32_t px[16 * 16] = {};
+            gReplaceCalls.store(0);
+            gSeedDuringReplace.store(UINT32_MAX);
+            [surfTex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:px bytesPerRow:64];
+            const uint32_t seedAfter = IOSurfaceGetSeed(surf);
+            CHECK(gReplaceCalls.load() == 1, "nmb_texture_replace called");
+            CHECK(gSeedDuringReplace.load() == seedBefore, "IOSurface seed must NOT be bumped before copy completes");
+            CHECK(seedAfter != seedBefore, "replaceRegion on IOSurface bumps kernel-global IOSurfaceGetSeed post-copy");
+            CHECK(gLastSeedFn(gLastSeedCtx) == seedAfter, "live seed callback reflects post-replaceRegion seed");
+            surfTex = nil;
+            rawBuf = nil;
+            CFRelease(surf);
+        }
 
         std::printf("PASS: m48_wave1_host (single=%d honest=%d mac=%d waitSurf=%d)\n",
                     single, honest, macOn, waitSurf);

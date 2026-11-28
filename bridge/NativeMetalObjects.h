@@ -202,6 +202,7 @@ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
 /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
 NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
 typedef uint32_t (*NmbSurfaceSeedFn)(const void *context);
+bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn surface_seed, const void *surface_context);
 // A texture over a surface with planes; a two-plane surface gives its OSType, the asked plane, its size, plane 1's offset and rows,
 // its YCbCr matrix (0 = BT.601/default, 1 = BT.709, 2 = BT.2020), and an optional IOSurface seed reader.
 NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset,
@@ -519,6 +520,7 @@ bool nmb_command_buffer_cpu_prof(const NmbCommandBuffer *, uint64_t *out24);
 /* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
 bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*hook)(void *, uint32_t, bool, bool));
+bool nmb_device_set_turnip_surface_gen_hook(const NmbDevice *, uint64_t (*hook)(uint64_t));
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 bool nmb_device_set_darwin_submit_manifest(const NmbDevice *, bool enabled);
 bool nmb_device_phase1_im_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);

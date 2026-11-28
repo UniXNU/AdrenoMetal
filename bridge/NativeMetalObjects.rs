@@ -1035,6 +1035,30 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
     })
 }
 
+/// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) on an imported no-copy buffer
+/// so OBS-3 submit manifests sample live `cpu_tag` at submit time (M4.8 P0-B1).
+///
+/// # Safety
+/// `surface_seed` and `surface_context` must remain valid until the buffer's import release callback runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(
+    buffer: *mut NmbBuffer,
+    surface_seed: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    surface_context: *const c_void,
+) -> bool {
+    guard(false, || {
+        let Some(seed_fn) = surface_seed else {
+            return Ok(true);
+        };
+        if surface_context.is_null() {
+            return Ok(true);
+        }
+        // SAFETY: caller guarantees validity until import release callback runs.
+        unsafe { get(buffer)?.0.slot()?.set_surface_seed_source(seed_fn, surface_context) };
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
     release(buffer)
@@ -3906,6 +3930,18 @@ pub extern "C" fn nmb_device_set_turnip_store_dontcare_hook(
     guard(false, || {
         // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
         unsafe { get(device)?.0.counters().set_turnip_store_dontcare_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_surface_gen_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(u64) -> u64>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_surface_gen_hook(hook); }
         Ok(true)
     })
 }

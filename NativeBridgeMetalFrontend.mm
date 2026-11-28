@@ -1412,6 +1412,7 @@ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffe
  pruneHeldImports(false,gone);
  gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
 }
+static uint32_t surfaceSeed(const void *context);
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
@@ -1425,6 +1426,9 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+ // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
+ // strictly after m2v unregisters the VkDeviceMemory in free_own().
+ nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
  if(key) {
   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
@@ -1648,7 +1652,15 @@ NB_RESOURCE_SPI
    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
   return;
  }
- if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+ if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {
+  NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+ } else if(_surface) {
+  // M4.8 P0-B1 cross-process coherence: bump kernel-global IOSurfaceGetSeed() strictly AFTER
+  // nmb_texture_replace() wrote host bytes (IOSurfaceLock(0) is recursive-safe on Darwin).
+  IOSurfaceLock(_surface,0,nullptr);
+  IOSurfaceUnlock(_surface,0,nullptr);
+  _hasSurfaceSeed=NO;
+ }
 }
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length {
  const bool twoBit=_pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165,alpha=_pvrtc>=164;
@@ -1657,8 +1669,13 @@ NB_RESOURCE_SPI
  std::vector<uint8_t> rgba((size_t)width*height*4);
  pvrtcDecode((const uint8_t *)bytes,length,width,height,twoBit,alpha,rgba.data());
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,width,height,1};
- if(!nmb_texture_replace(_handle,region,level,slice,rgba.data(),(uint64_t)width*4,(uint64_t)width*4*height,rgba.size()))
+ if(!nmb_texture_replace(_handle,region,level,slice,rgba.data(),(uint64_t)width*4,(uint64_t)width*4*height,rgba.size())) {
   NBLOG(@"native-metal: PVRTC replaceRegion refused: %@",lastError());
+ } else if(_surface) {
+  IOSurfaceLock(_surface,0,nullptr);
+  IOSurfaceUnlock(_surface,0,nullptr);
+  _hasSurfaceSeed=NO;
+ }
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
  [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
@@ -4649,7 +4666,17 @@ static char kUserDictionaryKey;
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out,unsigned attachmentIndex)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+  NBTexture *texture=(NBTexture *)a.texture;
+  if(IOSurfaceRef surf=texture.surface) {
+   [_surfaces addObject:texture];
+   const uint32_t seed=IOSurfaceGetSeed(surf);
+   if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
+    texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
+    NmbTexture *tHandle=texture.handle;
+    if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
+    else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
+   }
+  }
   [self own:texture];[self noteSurfaceWrite:texture];
   const size_t copiesBefore=resolveCopies.size();
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
@@ -6751,6 +6778,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(supportsManifest && supportsManifest()!=0) nmb_device_set_darwin_submit_manifest(gDevice,true);
    auto setDontCare=(void (*)(void *,uint32_t,bool,bool))dlsym(h,"tu_darwin_set_renderpass_store_dontcare");
    if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
+   auto querySurfaceGen=(uint64_t (*)(uint64_t))dlsym(h,"tu_darwin_query_surface_gen");
+   if(querySurfaceGen) nmb_device_set_turnip_surface_gen_hook(gDevice,querySurfaceGen);
    if(gPhase1) {
     auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
     auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");

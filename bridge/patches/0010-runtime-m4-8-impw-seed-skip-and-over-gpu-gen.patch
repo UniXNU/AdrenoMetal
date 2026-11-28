@@ -1,0 +1,642 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index ceca317f6..001b381f7 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -608,6 +608,26 @@ impl Buffer {
+         BufferObject::is_read_only(self)
+     }
+ 
++    /// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) for an imported
++    /// `HostMemory` buffer so OBS-3 submit manifests sample fresh `cpu_tag` values at submit time.
++    ///
++    /// # Safety
++    ///
++    /// `seed_fn(context)` must be thread-safe and `context` must remain valid until the buffer's
++    /// host-memory import release callback runs.
++    pub unsafe fn set_surface_seed_source(
++        &self,
++        seed_fn: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
++        context: *const std::ffi::c_void,
++    ) {
++        if let Some((mem, _, _)) = self.inner.block.memory.host_import_memory() {
++            self.inner
++                .core
++                .obs3_cpu_tags
++                .set_seed_source(mem, seed_fn, context);
++        }
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 91aaceeb0..b46f07bec 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -877,6 +877,8 @@ struct Atomics {
+     obs5_turnip_submit_seq_fn: AtomicUsize,
+     /// M4.7 optional Turnip hook `tu_darwin_set_renderpass_store_dontcare(cmd, color_mask, depth_dc, stencil_dc)`.
+     m47_turnip_store_dontcare_fn: AtomicUsize,
++    /// M4.8 optional Turnip hook `tu_darwin_query_surface_gen(vk_memory) -> u64` for 3D-4 RW Over seed-skip.
++    m48_turnip_surface_gen_fn: AtomicUsize,
+     /// M4.7 stats: [dontcare_stores_applied, over_dir_upload_skips, over_dir_readback_skips,
+     /// over_seed_upload_skips, over_seed_upload_skip_bytes, dyn_state_calls_saved].
+     m47_stats: [AtomicU64; 6],
+@@ -1762,6 +1764,42 @@ impl Counters {
+         );
+     }
+ 
++    /// Registers optional M4.8 Turnip C callback (`tu_darwin_query_surface_gen`) returning the
++    /// kernel `SurfaceGenTable` generation `(overflow_gen << 32) | entry_gen` for an imported
++    /// `VkDeviceMemory`, or `0` if unsupported/untracked.
++    ///
++    /// # Safety
++    ///
++    /// Any non-`None` function pointer must remain valid for the lifetime of this device and
++    /// accept a raw `VkDeviceMemory` (`u64`) handle.
++    pub unsafe fn set_turnip_surface_gen_hook(
++        &self,
++        hook: Option<unsafe extern "C" fn(u64) -> u64>,
++    ) {
++        self.atomics.m48_turnip_surface_gen_fn.store(
++            hook.map_or(0, |f| f as usize),
++            Relaxed,
++        );
++    }
++
++    pub(crate) fn has_turnip_surface_gen_hook(&self) -> bool {
++        self.atomics.m48_turnip_surface_gen_fn.load(Relaxed) != 0
++    }
++
++    pub(crate) fn call_turnip_surface_gen(&self, memory: ash::vk::DeviceMemory) -> u64 {
++        let addr = self.atomics.m48_turnip_surface_gen_fn.load(Relaxed);
++        if addr == 0 {
++            return 0;
++        }
++        let raw = ash::vk::Handle::as_raw(memory);
++        if raw == 0 {
++            return 0;
++        }
++        // SAFETY: registered by the host frontend from the loaded Turnip dylib.
++        let func: unsafe extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr) };
++        unsafe { func(raw) }
++    }
++
+     pub(crate) fn call_turnip_store_dontcare(
+         &self,
+         command: ash::vk::CommandBuffer,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index d2c918c36..de349bf61 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -403,6 +403,7 @@ pub(crate) struct Core {
+     /// The device's own ranges a shader reaches by device address, live and lately freed, for a
+     /// lost device's fault report.
+     pub(crate) spans: crate::fault::Spans,
++    pub(crate) obs3_cpu_tags: crate::obs3::Obs3CpuTagRegistry,
+     /// Resource ids, for the hazard sets.
+     pub(crate) ids: Ids,
+     /// The heaps' ids in the hazard sets, which their resources take.
+@@ -988,6 +989,7 @@ impl Device {
+             limits,
+             ring: Ring::new(),
+             spans: crate::fault::Spans::default(),
++            obs3_cpu_tags: crate::obs3::Obs3CpuTagRegistry::default(),
+             ids: Ids::new(),
+             heap_ids: HeapIds::default(),
+             translator,
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 1de4a1448..3c6c88628 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2253,6 +2253,14 @@ pub(crate) unsafe fn import(
+     // SAFETY: the buffer has device-address usage and is bound.
+     let address = unsafe { device.get_buffer_device_address(&address) };
+     let class = match own {
++        Own::Import {
++            handle: crate::ImportHandle::HostMemory,
++            ..
++        } => {
++            core.obs3_cpu_tags.register(memory);
++            core.counters.imported(len);
++            MemoryClass::Shared
++        }
+         Own::Import { .. } => {
+             core.counters.imported(len);
+             MemoryClass::Shared
+@@ -2739,6 +2747,8 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
+         core.counters.fall(Gauge::SurfaceBuffers);
+         return;
+     }
++    // Remove CPU tag source strictly before vkFreeMemory and host release() callback.
++    core.obs3_cpu_tags.unregister(memory.memory);
+     // SAFETY: as above; nothing else is bound to the memory.
+     unsafe { free(&core.device, memory.memory) };
+     core.counters.fall(Gauge::Blocks);
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+index 6b575db80..f3e909fd6 100644
+--- a/crates/metal2vulkan-runtime/src/obs3.rs
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -24,7 +24,10 @@ pub(crate) const MANIFEST_REASON_NO_MANIFEST: u32 = 1 << 6;
+ #[allow(dead_code)]
+ pub(crate) const MANIFEST_REASON_CHUNK_SPLIT: u32 = 1 << 7;
+ 
+-pub(crate) const MAX_MANIFEST_ACCESSES: usize = 60;
++pub(crate) const MAX_MANIFEST_ACCESSES: usize = 40;
++
++/// Flag set in `VkDarwinSubmitAccessManifestUNIXNU::reserved` indicating `cpu_tag` is populated.
++pub(crate) const MANIFEST_FLAG_HAS_CPU_TAGS: u32 = 1 << 0;
+ 
+ /// Private vendor-reserved VkStructureType matching Turnip `vk_queue.h`.
+ pub(crate) const VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU: vk::StructureType =
+@@ -33,6 +36,111 @@ pub(crate) const VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU: vk::Str
+ /// `(VkDeviceMemory, start_byte, end_byte, total_memory_len)` for an imported `HostMemory` block.
+ pub(crate) type ImportedRange = (vk::DeviceMemory, u64, u64, u64);
+ 
++/// Per-imported-`VkDeviceMemory` CPU dirty tracker for M4.8 P0-B1 (`gpu-impw-seed-skip`).
++/// Samples live `IOSurfaceGetSeed()` at `submit()` time and combines with `inproc_cpu_write_gen`
++/// bumped by `Texture::replace_region()`. Non-IOSurface imports keep `seed_source == None` and emit
++/// `cpu_tag == 0` (never skip maintenance).
++pub(crate) struct HostImportCpuState {
++    seed_source: std::sync::Mutex<Option<(unsafe extern "C" fn(*const c_void) -> u32, usize)>>,
++    inproc_cpu_write_gen: std::sync::atomic::AtomicU32,
++}
++
++impl HostImportCpuState {
++    pub(crate) fn new() -> Self {
++        Self {
++            seed_source: std::sync::Mutex::new(None),
++            inproc_cpu_write_gen: std::sync::atomic::AtomicU32::new(0),
++        }
++    }
++
++    pub(crate) fn set_seed_source(
++        &self,
++        seed_fn: unsafe extern "C" fn(*const c_void) -> u32,
++        context: *const c_void,
++    ) {
++        let mut guard = self.seed_source.lock().unwrap_or_else(|e| e.into_inner());
++        *guard = Some((seed_fn, context as usize));
++    }
++
++    pub(crate) fn bump_cpu_write_gen(&self) {
++        self.inproc_cpu_write_gen
++            .fetch_add(1, std::sync::atomic::Ordering::Release);
++    }
++
++    pub(crate) fn sample_cpu_tag(&self) -> u64 {
++        let src = *self.seed_source.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((seed_fn, ctx)) = src else {
++            return 0;
++        };
++        // SAFETY: caller registered a valid callback/context kept alive until `unregister()`
++        // runs strictly before the import release callback frees the surface.
++        let seed = unsafe { seed_fn(ctx as *const c_void) };
++        let gen = self
++            .inproc_cpu_write_gen
++            .load(std::sync::atomic::Ordering::Acquire)
++            & 0x7fff_ffff;
++        (1u64 << 63) | (u64::from(gen) << 32) | u64::from(seed)
++    }
++}
++
++/// Device-scoped registry mapping imported `VkDeviceMemory` raw handles to `HostImportCpuState`.
++/// Holding the read lock across `sample_cpu_tag()` serializes with `unregister()` (write lock)
++/// called in `memory::free_own` strictly before `vkFreeMemory` and the host `release` callback.
++#[derive(Default)]
++pub(crate) struct Obs3CpuTagRegistry {
++    map: std::sync::RwLock<std::collections::HashMap<u64, std::sync::Arc<HostImportCpuState>>>,
++}
++
++impl Obs3CpuTagRegistry {
++    pub(crate) fn register(&self, memory: vk::DeviceMemory) {
++        let raw = vk::Handle::as_raw(memory);
++        if raw == 0 {
++            return;
++        }
++        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
++        map.insert(raw, std::sync::Arc::new(HostImportCpuState::new()));
++    }
++
++    pub(crate) fn unregister(&self, memory: vk::DeviceMemory) {
++        let raw = vk::Handle::as_raw(memory);
++        if raw == 0 {
++            return;
++        }
++        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
++        map.remove(&raw);
++    }
++
++    pub(crate) fn set_seed_source(
++        &self,
++        memory: vk::DeviceMemory,
++        seed_fn: unsafe extern "C" fn(*const c_void) -> u32,
++        context: *const c_void,
++    ) {
++        let raw = vk::Handle::as_raw(memory);
++        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
++        if let Some(state) = map.get(&raw) {
++            state.set_seed_source(seed_fn, context);
++        }
++    }
++
++    pub(crate) fn bump_cpu_write_gen(&self, memory: vk::DeviceMemory) {
++        let raw = vk::Handle::as_raw(memory);
++        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
++        if let Some(state) = map.get(&raw) {
++            state.bump_cpu_write_gen();
++        }
++    }
++
++    pub(crate) fn sample_cpu_tag(&self, memory: vk::DeviceMemory) -> u64 {
++        let raw = vk::Handle::as_raw(memory);
++        if raw == 0 {
++            return 0;
++        }
++        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
++        map.get(&raw).map_or(0, |state| state.sample_cpu_tag())
++    }
++}
++
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+ pub(crate) struct VkDarwinSubmitAccessEntryUNIXNU {
+@@ -41,6 +149,7 @@ pub(crate) struct VkDarwinSubmitAccessEntryUNIXNU {
+     pub(crate) size: u64,
+     pub(crate) access: u32,
+     pub(crate) reserved: u32,
++    pub(crate) cpu_tag: u64,
+ }
+ 
+ #[repr(C)]
+@@ -185,7 +294,10 @@ impl AccessManifest {
+         }
+     }
+ 
+-    pub(crate) fn to_vk_entries(&self) -> Vec<VkDarwinSubmitAccessEntryUNIXNU> {
++    pub(crate) fn to_vk_entries(
++        &self,
++        tags: &Obs3CpuTagRegistry,
++    ) -> Vec<VkDarwinSubmitAccessEntryUNIXNU> {
+         self.entries
+             .iter()
+             .filter_map(|e| {
+@@ -199,6 +311,7 @@ impl AccessManifest {
+                     size,
+                     access: e.access,
+                     reserved: 0,
++                    cpu_tag: tags.sample_cpu_tag(e.memory),
+                 })
+             })
+             .collect()
+@@ -782,6 +895,46 @@ mod tests {
+         assert_ne!(a.reasons & MANIFEST_REASON_UNBOUND_ESCAPE, 0);
+     }
+ 
++    #[test]
++    fn obs3_p0b1_live_cpu_tag_sampling_and_unregistered_zero() {
++        use std::sync::atomic::{AtomicU32, Ordering};
++        static SEED: AtomicU32 = AtomicU32::new(10);
++        unsafe extern "C" fn read_seed(ctx: *const c_void) -> u32 {
++            // SAFETY: points to SEED static in this test.
++            unsafe { (*(ctx as *const AtomicU32)).load(Ordering::Acquire) }
++        }
++        let reg = Obs3CpuTagRegistry::default();
++        let surf_mem = vk::DeviceMemory::from_raw(0x1111);
++        let raw_mem = vk::DeviceMemory::from_raw(0x2222);
++        reg.register(surf_mem);
++        reg.register(raw_mem);
++        reg.set_seed_source(surf_mem, read_seed, (&SEED as *const AtomicU32).cast());
++
++        let mut m = AccessManifest::default();
++        m.record(surf_mem, 0, 4096, 8192, ACCESS_READ);
++        m.record(raw_mem, 0, 4096, 8192, ACCESS_READ);
++        let v1 = m.to_vk_entries(&reg);
++        assert_eq!(v1.len(), 2);
++        assert_eq!(v1[0].cpu_tag, (1u64 << 63) | 10);
++        assert_eq!(v1[1].cpu_tag, 0, "non-IOSurface import must keep cpu_tag=0");
++
++        // Live seed change sampled at submit time.
++        SEED.store(11, Ordering::Release);
++        let v2 = m.to_vk_entries(&reg);
++        assert_eq!(v2[0].cpu_tag, (1u64 << 63) | 11);
++
++        // replace_region inproc_cpu_write_gen bump changes cpu_tag even if seed unchanged.
++        reg.bump_cpu_write_gen(surf_mem);
++        let v3 = m.to_vk_entries(&reg);
++        assert_eq!(v3[0].cpu_tag, (1u64 << 63) | (1u64 << 32) | 11);
++
++        // Unregister removes tag before release callback runs.
++        reg.unregister(surf_mem);
++        let v4 = m.to_vk_entries(&reg);
++        assert_eq!(v4[0].cpu_tag, 0);
++        assert_eq!(MAX_MANIFEST_ACCESSES, 40);
++    }
++
+     #[test]
+     fn obs3_manifest_escape_reasons() {
+         let mut m = AccessManifest::default();
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 352632a11..d254ec224 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -166,10 +166,10 @@ pub(crate) struct Overs {
+     /// The textures used whose images a command wrote since their bytes last went back
+     /// (`Used::buffer_stale`).
+     ahead: usize,
+-    /// M4.7 seed-skip: `(texture_id, image, seed_state, seed_tag)` for leaning non-exported
+-    /// textures whose upload commits `uploaded_seed = seed_tag` only once `submit.rs` records the
+-    /// leading copy for `image`.
+-    pending_seed_uploads: Vec<(u32, vk::Image, Arc<OverSeedState>, u64)>,
++    /// M4.7/M4.8 seed-skip: `(texture_id, image, seed_state, seed_tag, gpu_gen)` for leaning
++    /// non-exported textures whose upload commits `(uploaded_seed, uploaded_gpu_gen)` only once
++    /// `submit.rs` records the leading copy for `image`.
++    pending_seed_uploads: Vec<(u32, vk::Image, Arc<OverSeedState>, u64, u64)>,
+ }
+ 
+ /// A texture over a buffer in an image of its own that a segment used.
+@@ -353,7 +353,7 @@ impl Overs {
+             }
+         } else if !copy.exported && over_seed_skip_enabled() {
+             if let Some(st) = &seed_state {
+-                if let Some((cur_tag, already_uploaded)) = st.is_current_uploaded() {
++                if let Some((cur_tag, gpu_gen, already_uploaded)) = st.check_uploaded(counters) {
+                     if already_uploaded {
+                         leans = false;
+                         if let Some(c) = counters {
+@@ -361,7 +361,7 @@ impl Overs {
+                         }
+                     } else {
+                         self.pending_seed_uploads
+-                            .push((id, copy.image, Arc::clone(st), cur_tag));
++                            .push((id, copy.image, Arc::clone(st), cur_tag, gpu_gen));
+                     }
+                 }
+             }
+@@ -499,7 +499,7 @@ impl Overs {
+     }
+ 
+     /// Pending IOSurface seed tags to commit once `submit.rs` records the leading upload.
+-    pub(crate) fn pending_seed_uploads(&self) -> &[(u32, vk::Image, Arc<OverSeedState>, u64)] {
++    pub(crate) fn pending_seed_uploads(&self) -> &[(u32, vk::Image, Arc<OverSeedState>, u64, u64)] {
+         &self.pending_seed_uploads
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 962571276..91ac2bb20 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6259,7 +6259,7 @@ mod m47_opt_tests {
+ 
+     #[test]
+     fn over_seed_state_lifecycle_and_invalidation() {
+-        let ro = OverSeedState::new(true);
++        let ro = OverSeedState::new(true, vk::DeviceMemory::null());
+         assert_eq!(ro.is_current_uploaded(), None);
+         ro.set_seed(7);
+         assert_eq!(ro.is_current_uploaded(), Some((7 | (1u64 << 63), false)));
+@@ -6310,10 +6310,40 @@ mod m47_opt_tests {
+         assert!(!resolved_ro.intersects(
+             crate::TextureUsage::RENDER_TARGET | crate::TextureUsage::SHADER_WRITE
+         ));
+-        let rw = OverSeedState::new(false);
++        let rw = OverSeedState::new(false, vk::Handle::from_raw(0x5555));
+         rw.set_seed(42);
+         rw.mark_uploaded(42 | (1u64 << 63));
+-        assert_eq!(rw.is_current_uploaded(), None);
++        assert_eq!(rw.is_current_uploaded(), None, "without surface_gen hook, RW never skips");
++
++        // M4.8 3D-4: RW texture skips ONLY when BOTH CPU seed AND kernel SurfaceGenTable match.
++        static GPU_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new((1u64 << 32) | 1);
++        unsafe extern "C" fn mock_surface_gen(raw_mem: u64) -> u64 {
++            if raw_mem == 0x5555 {
++                GPU_GEN.load(std::sync::atomic::Ordering::Acquire)
++            } else {
++                0
++            }
++        }
++        let counters = crate::counters::Counters::new();
++        // SAFETY: mock_surface_gen is a static fn in this test.
++        unsafe { counters.set_turnip_surface_gen_hook(Some(mock_surface_gen)); }
++        let tag42 = 42u64 | (1u64 << 63);
++        let g1 = (1u64 << 32) | 1;
++        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g1, false)));
++        rw.mark_uploaded_with_gpu_gen(tag42, g1);
++        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g1, true)), "idle RW skips");
++
++        // Cross-process GPU write bumps gpu_write_gen without changing IOSurfaceGetSeed -> re-upload!
++        let g2 = (1u64 << 32) | 2;
++        GPU_GEN.store(g2, std::sync::atomic::Ordering::Release);
++        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g2, false)), "GPU write forces re-upload");
++        rw.mark_uploaded_with_gpu_gen(tag42, g2);
++        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g2, true)));
++
++        // Cross-process CPU write bumps IOSurfaceGetSeed -> re-upload!
++        rw.set_seed(43);
++        let tag43 = 43u64 | (1u64 << 63);
++        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag43, g2, false)), "CPU write forces re-upload");
+     }
+ 
+     #[test]
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 486b99f58..eadf5e756 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -531,7 +531,7 @@ struct Batch {
+     /// (`crate::over::ManagedOvers`).
+     overs: Vec<OverCopy>,
+     /// M4.7 `m2v-over-seed-skip`: `(image, state, seed_tag)` to commit after leading copy records.
+-    seed_uploads: Vec<(vk::Image, Arc<crate::texture::OverSeedState>, u64)>,
++    seed_uploads: Vec<(vk::Image, Arc<crate::texture::OverSeedState>, u64, u64)>,
+     /// The copies back owed first by textures over a Managed buffer's device copy whose ranges
+     /// meet those, for writes already submitted, with their images, which the upload keeps.
+     backs: Vec<over::Back>,
+@@ -1956,8 +1956,8 @@ impl WorkState {
+                 group.overs.push(copy);
+             }
+         }
+-        for (_, image, st, tag) in segment.overs.pending_seed_uploads() {
+-            group.seed_uploads.push((*image, Arc::clone(st), *tag));
++        for (_, image, st, tag, gpu_gen) in segment.overs.pending_seed_uploads() {
++            group.seed_uploads.push((*image, Arc::clone(st), *tag, *gpu_gen));
+         }
+         for image in &segment.planes {
+             image.keep_plane(&mut group.planes);
+@@ -2636,9 +2636,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             last.manifest.record_over_copies(&overs, true);
+             up
+         };
+-        for (img, st, tag) in &seed_uploads {
++        for (img, st, tag, gpu_gen) in &seed_uploads {
+             if overs.iter().any(|c| c.image == *img) {
+-                st.mark_uploaded(*tag);
++                st.mark_uploaded_with_gpu_gen(*tag, *gpu_gen);
+             }
+         }
+         last.im_upload_bytes = last.im_upload_bytes.saturating_add(im_upload);
+@@ -2770,7 +2770,10 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             let send_manifest = core.counters.darwin_submit_manifest_enabled();
+             let manifest_entries: Vec<Vec<crate::obs3::VkDarwinSubmitAccessEntryUNIXNU>> =
+                 if send_manifest {
+-                    merged.iter().map(|info| info.manifest.to_vk_entries()).collect()
++                    merged
++                        .iter()
++                        .map(|info| info.manifest.to_vk_entries(&core.obs3_cpu_tags))
++                        .collect()
+                 } else {
+                     Vec::new()
+                 };
+@@ -2785,7 +2788,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                             complete: u32::from(info.manifest.complete),
+                             incomplete_flags: info.manifest.reasons,
+                             entry_count: entries.len() as u32,
+-                            reserved: 0,
++                            reserved: crate::obs3::MANIFEST_FLAG_HAS_CPU_TAGS,
+                             manifest_seq: core.counters.next_manifest_seq(),
+                             p_entries: if entries.is_empty() {
+                                 std::ptr::null()
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2d4d9d22b..ff74da3ca 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -219,6 +219,10 @@ pub struct Texture {
+ pub(crate) struct OverSeedState {
+     pub(crate) current_seed: std::sync::atomic::AtomicU64,
+     pub(crate) uploaded_seed: std::sync::atomic::AtomicU64,
++    /// M4.8 3D-4: kernel `SurfaceGenTable` generation at last upload for RW/Unknown Over textures.
++    pub(crate) uploaded_gpu_gen: std::sync::atomic::AtomicU64,
++    /// Backing imported `VkDeviceMemory` handle for querying `SurfaceGenTable`.
++    pub(crate) imported_host_mem: vk::DeviceMemory,
+     /// True only when this texture is an imported host-memory `Over` texture without RT/write usage.
+     pub(crate) read_only_imported: bool,
+ }
+@@ -228,10 +232,12 @@ impl OverSeedState {
+     const GEN_MASK: u64 = 0x7fff_ffffu64 << 32;
+     const SEED_MASK: u64 = 0xffff_ffffu64;
+ 
+-    pub(crate) fn new(read_only_imported: bool) -> Self {
++    pub(crate) fn new(read_only_imported: bool, imported_host_mem: vk::DeviceMemory) -> Self {
+         Self {
+             current_seed: std::sync::atomic::AtomicU64::new(0),
+             uploaded_seed: std::sync::atomic::AtomicU64::new(0),
++            uploaded_gpu_gen: std::sync::atomic::AtomicU64::new(0),
++            imported_host_mem,
+             read_only_imported,
+         }
+     }
+@@ -270,23 +276,64 @@ impl OverSeedState {
+         self.uploaded_seed.store(0, Ordering::Release);
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn is_current_uploaded(&self) -> Option<(u64, bool)> {
+-        if !self.read_only_imported {
+-            return None;
+-        }
++        self.check_uploaded(None).map(|(tag, _, skip)| (tag, skip))
++    }
++
++    /// Checks whether this `Over` shadow image already matches the backing IOSurface.
++    /// Returns `Some((seed_tag, gpu_gen, already_uploaded))`:
++    /// - Read-only imported textures use `IOSurfaceGetSeed()` alone (`gpu_gen = 0`).
++    /// - RW / `MTLTextureUsageUnknown` imported textures (M4.8 3D-4) require BOTH unchanged
++    ///   `IOSurfaceGetSeed()` AND unchanged nonzero kernel `SurfaceGenTable` `gpu_write_gen`.
++    pub(crate) fn check_uploaded(
++        &self,
++        counters: Option<&crate::counters::Counters>,
++    ) -> Option<(u64, u64, bool)> {
+         let cur = self.current_seed.load(Ordering::Acquire);
+         if (cur & Self::VALID_BIT) == 0 {
+             return None;
+         }
+         let up = self.uploaded_seed.load(Ordering::Acquire);
+-        Some((cur, up == cur))
++        if self.read_only_imported {
++            return Some((cur, 0, up == cur));
++        }
++        let c = counters?;
++        if !c.has_turnip_surface_gen_hook() || self.imported_host_mem == vk::DeviceMemory::null() {
++            return None;
++        }
++        if up == cur {
++            let up_gpu = self.uploaded_gpu_gen.load(Ordering::Acquire);
++            let cur_gpu = c.call_turnip_surface_gen(self.imported_host_mem);
++            if cur_gpu == 0 {
++                return None;
++            }
++            let still_same = up_gpu != 0
++                && cur_gpu == up_gpu
++                && self.uploaded_seed.load(Ordering::Acquire) == cur;
++            return Some((cur, cur_gpu, still_same));
++        }
++        let cur_gpu = c.call_turnip_surface_gen(self.imported_host_mem);
++        if cur_gpu == 0 {
++            return None;
++        }
++        Some((cur, cur_gpu, false))
+     }
+ 
++    #[cfg(test)]
+     pub(crate) fn mark_uploaded(&self, seed_tag: u64) {
+-        if !self.read_only_imported || (seed_tag & Self::VALID_BIT) == 0 {
++        self.mark_uploaded_with_gpu_gen(seed_tag, 0);
++    }
++
++    pub(crate) fn mark_uploaded_with_gpu_gen(&self, seed_tag: u64, gpu_gen: u64) {
++        if (seed_tag & Self::VALID_BIT) == 0 {
++            return;
++        }
++        if !self.read_only_imported && gpu_gen == 0 {
+             return;
+         }
+         if self.current_seed.load(Ordering::Acquire) == seed_tag {
++            self.uploaded_gpu_gen.store(gpu_gen, Ordering::Release);
+             self.uploaded_seed.store(seed_tag, Ordering::Release);
+             if self.current_seed.load(Ordering::Acquire) != seed_tag {
+                 let _ = self.uploaded_seed.compare_exchange(
+@@ -1994,12 +2041,12 @@ impl Device {
+             heap: heap_id,
+             place,
+             over_seed: named.as_ref().and_then(|n| match &n.form {
+-                Form::Copied(_) if n.buffer.host_import_range().is_some() => {
++                Form::Copied(_) => n.buffer.host_import_range().map(|(mem, _, _, _)| {
+                     let writable = usage.intersects(
+                         TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE,
+                     );
+-                    Some(Arc::new(OverSeedState::new(!writable)))
+-                }
++                    Arc::new(OverSeedState::new(!writable, mem))
++                }),
+                 _ => None,
+             }),
+             named,
+@@ -5339,6 +5386,9 @@ impl Texture {
+             if let Some(st) = inner.over_seed_state() {
+                 st.invalidate();
+             }
++            if let Some((mem, _, _, _)) = inner.host_import_range() {
++                inner.core.obs3_cpu_tags.bump_cpu_write_gen(mem);
++            }
+             let Some(buffer) = inner.over() else {
+                 return self.upload_region(region, level, slice);
+             };
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 647ea1e52..b5865bf5e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5904,6 +5904,7 @@ method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u6
+ method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
+ method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::offset	pub fn offset(&self) -> u64
++method	metal2vulkan-runtime::Buffer::set_surface_seed_source	pub unsafe fn set_surface_seed_source(&self, seed_fn: unsafe extern "C" fn(*const std::ffi::c_void) -> u32, context: *const std::ffi::c_void)
+ method	metal2vulkan-runtime::ClearColor::new	pub fn new(red: f64, green: f64, blue: f64, alpha: f64) -> ClearColor
+ method	metal2vulkan-runtime::ColorAttachmentDescriptor::new	pub fn new(pixel_format: metal::PixelFormat) -> ColorAttachmentDescriptor
+ method	metal2vulkan-runtime::ColorAttachmentDescriptor::specialized	#[must_use] pub fn specialized(&self) -> ColorAttachmentDescriptor
+@@ -5984,6 +5985,7 @@ method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&s
+ method	metal2vulkan-runtime::Counters::set_darwin_submit_manifest	pub fn set_darwin_submit_manifest(&self, enabled: bool)
+ method	metal2vulkan-runtime::Counters::set_phase1_turnip_hooks	pub unsafe fn set_phase1_turnip_hooks(&self, set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>, set_submit_seq: Option<unsafe extern "C" fn(u64)>)
+ method	metal2vulkan-runtime::Counters::set_turnip_store_dontcare_hook	pub unsafe fn set_turnip_store_dontcare_hook(&self, hook: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, bool, bool)>)
++method	metal2vulkan-runtime::Counters::set_turnip_surface_gen_hook	pub unsafe fn set_turnip_surface_gen_hook(&self, hook: Option<unsafe extern "C" fn(u64) -> u64>)
+ method	metal2vulkan-runtime::Counters::variant_makes	pub fn variant_makes(&self, from: u64) -> Vec<VariantMake>
+ method	metal2vulkan-runtime::DepthStencilState::descriptor	pub fn descriptor(&self) -> &DepthStencilDescriptor
+ method	metal2vulkan-runtime::DepthStencilState::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>
