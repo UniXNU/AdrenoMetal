@@ -1,0 +1,417 @@
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 91ac2bb20..b9dc55a1f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6259,35 +6259,98 @@ mod m47_opt_tests {
+ 
+     #[test]
+     fn over_seed_state_lifecycle_and_invalidation() {
+-        let ro = OverSeedState::new(true, vk::DeviceMemory::null());
+-        assert_eq!(ro.is_current_uploaded(), None);
++        // M4.9 (#767 Fix #1 & #2): ALL imported Over textures (RO & RW/Unknown) require BOTH
++        // unchanged nonzero IOSurfaceGetSeed() AND unchanged nonzero kernel SurfaceGenTable
++        // gpu_write_gen; missing/zero hook returns None conservatively; Mutex<OverSeedInner>
++        // keeps (current_seed, uploaded_seed, uploaded_gpu_gen) strictly atomic.
++        static GPU_GEN: std::sync::atomic::AtomicU64 =
++            std::sync::atomic::AtomicU64::new((1u64 << 32) | 1);
++        unsafe extern "C" fn mock_surface_gen(raw_mem: u64) -> u64 {
++            if raw_mem == 0x5555 || raw_mem == 0x6666 {
++                GPU_GEN.load(std::sync::atomic::Ordering::Acquire)
++            } else {
++                0
++            }
++        }
++
++        let counters = crate::counters::Counters::new();
++        let ro = OverSeedState::new(vk::Handle::from_raw(0x6666));
++        assert_eq!(ro.check_uploaded(None), None);
++        assert_eq!(ro.check_uploaded(Some(&counters)), None, "without hook, RO never skips");
++
++        // SAFETY: mock_surface_gen is a static fn in this test.
++        unsafe { counters.set_turnip_surface_gen_hook(Some(mock_surface_gen)); }
++
++        // Unset seed -> None even with hook installed.
++        assert_eq!(ro.check_uploaded(Some(&counters)), None);
++
++        let g1 = (1u64 << 32) | 1;
++        GPU_GEN.store(g1, std::sync::atomic::Ordering::Release);
+         ro.set_seed(7);
+-        assert_eq!(ro.is_current_uploaded(), Some((7 | (1u64 << 63), false)));
+-        // Uncommitted CB does NOT mark uploaded.
+-        assert_eq!(ro.is_current_uploaded(), Some((7 | (1u64 << 63), false)));
+-        // Commit after leading copy records marks seed resident.
+-        ro.mark_uploaded(7 | (1u64 << 63));
+-        assert_eq!(ro.is_current_uploaded(), Some((7 | (1u64 << 63), true)));
+-        // CPU updates IOSurface -> seed increments -> requires fresh upload.
++        let tag7 = 7u64 | (1u64 << 63);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag7, g1, false)));
++
++        // Zero gpu_gen mark is ignored (cannot mark uploaded without valid kernel generation).
++        ro.mark_uploaded_with_gpu_gen(tag7, 0);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag7, g1, false)));
++
++        // Valid mark commits atomically -> idle RO skips!
++        ro.mark_uploaded_with_gpu_gen(tag7, g1);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag7, g1, true)));
++
++        // #767 Fix #1: Cross-process GPU render into RO imported IOSurface bumps gpu_write_gen
++        // WITHOUT bumping IOSurfaceGetSeed() -> MUST force re-upload (no stale Frame 1 freeze)!
++        let g2 = (1u64 << 32) | 2;
++        GPU_GEN.store(g2, std::sync::atomic::Ordering::Release);
++        assert_eq!(
++            ro.check_uploaded(Some(&counters)),
++            Some((tag7, g2, false)),
++            "RO imported Over must re-upload on cross-process GPU write"
++        );
++        ro.mark_uploaded_with_gpu_gen(tag7, g2);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag7, g2, true)));
++
++        // CPU write bumps IOSurfaceGetSeed -> re-upload!
+         ro.set_seed(8);
+-        assert_eq!(ro.is_current_uploaded(), Some((8 | (1u64 << 63), false)));
+-        ro.mark_uploaded(8 | (1u64 << 63));
+-        assert_eq!(ro.is_current_uploaded(), Some((8 | (1u64 << 63), true)));
+-        // GPU write or replace_region invalidates uploaded seed AND bumps generation.
++        let tag8 = 8u64 | (1u64 << 63);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag8, g2, false)));
++        ro.mark_uploaded_with_gpu_gen(tag8, g2);
++        assert_eq!(ro.check_uploaded(Some(&counters)), Some((tag8, g2, true)));
++
++        // Invalidation clears uploaded_seed & uploaded_gpu_gen AND bumps 31-bit ABA generation.
+         ro.invalidate();
+-        let (tag_after_inv, uploaded_after_inv) = ro.is_current_uploaded().expect("still valid");
++        let (tag_after_inv, g_after_inv, uploaded_after_inv) =
++            ro.check_uploaded(Some(&counters)).expect("still valid");
+         assert!(!uploaded_after_inv);
+-        assert_ne!(tag_after_inv, 8 | (1u64 << 63), "invalidate must bump 31-bit generation");
+-        // Async submit ABA: stale mark_uploaded with pre-invalidation tag MUST be rejected!
+-        ro.mark_uploaded(8 | (1u64 << 63));
+-        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, false)));
+-        // Setting same or new seed preserves bumped generation; fresh upload commits cleanly.
++        assert_eq!(g_after_inv, g2);
++        assert_ne!(tag_after_inv, tag8, "invalidate must bump 31-bit generation");
++
++        // Async submit ABA: stale mark_uploaded_with_gpu_gen with pre-invalidation tag is rejected!
++        ro.mark_uploaded_with_gpu_gen(tag8, g2);
++        assert_eq!(
++            ro.check_uploaded(Some(&counters)),
++            Some((tag_after_inv, g2, false))
++        );
+         ro.set_seed(8);
+-        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, false)));
+-        ro.mark_uploaded(tag_after_inv);
+-        assert_eq!(ro.is_current_uploaded(), Some((tag_after_inv, true)));
++        assert_eq!(
++            ro.check_uploaded(Some(&counters)),
++            Some((tag_after_inv, g2, false))
++        );
++        ro.mark_uploaded_with_gpu_gen(tag_after_inv, g2);
++        assert_eq!(
++            ro.check_uploaded(Some(&counters)),
++            Some((tag_after_inv, g2, true))
++        );
++
++        // Null handle / 0 gpu_gen conservatively returns None.
++        let null_st = OverSeedState::new(vk::DeviceMemory::null());
++        null_st.set_seed(9);
++        assert_eq!(null_st.check_uploaded(Some(&counters)), None);
++        let zero_gen_st = OverSeedState::new(vk::Handle::from_raw(0x9999));
++        zero_gen_st.set_seed(9);
++        assert_eq!(zero_gen_st.check_uploaded(Some(&counters)), None);
+ 
+-        // Writable/RT (including MTLTextureUsageUnknown normalized via usage_taken) NEVER skip via seed.
++        // Verify usage_taken behavior remains intact.
+         let mut unknown_desc = crate::TextureDescriptor::new(
+             crate::TextureType::Type2D,
+             crate::PixelFormat::BGRA8Unorm,
+@@ -6299,53 +6362,7 @@ mod m47_opt_tests {
+         assert!(resolved_unknown.intersects(
+             crate::TextureUsage::RENDER_TARGET | crate::TextureUsage::SHADER_WRITE
+         ));
+-        let mut ro_desc = crate::TextureDescriptor::new(
+-            crate::TextureType::Type2D,
+-            crate::PixelFormat::BGRA8Unorm,
+-            64,
+-            64,
+-        );
+-        ro_desc.usage = crate::TextureUsage::SHADER_READ;
+-        let resolved_ro = crate::texture::usage_taken(&ro_desc);
+-        assert!(!resolved_ro.intersects(
+-            crate::TextureUsage::RENDER_TARGET | crate::TextureUsage::SHADER_WRITE
+-        ));
+-        let rw = OverSeedState::new(false, vk::Handle::from_raw(0x5555));
+-        rw.set_seed(42);
+-        rw.mark_uploaded(42 | (1u64 << 63));
+-        assert_eq!(rw.is_current_uploaded(), None, "without surface_gen hook, RW never skips");
+-
+-        // M4.8 3D-4: RW texture skips ONLY when BOTH CPU seed AND kernel SurfaceGenTable match.
+-        static GPU_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new((1u64 << 32) | 1);
+-        unsafe extern "C" fn mock_surface_gen(raw_mem: u64) -> u64 {
+-            if raw_mem == 0x5555 {
+-                GPU_GEN.load(std::sync::atomic::Ordering::Acquire)
+-            } else {
+-                0
+-            }
+-        }
+-        let counters = crate::counters::Counters::new();
+-        // SAFETY: mock_surface_gen is a static fn in this test.
+-        unsafe { counters.set_turnip_surface_gen_hook(Some(mock_surface_gen)); }
+-        let tag42 = 42u64 | (1u64 << 63);
+-        let g1 = (1u64 << 32) | 1;
+-        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g1, false)));
+-        rw.mark_uploaded_with_gpu_gen(tag42, g1);
+-        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g1, true)), "idle RW skips");
+-
+-        // Cross-process GPU write bumps gpu_write_gen without changing IOSurfaceGetSeed -> re-upload!
+-        let g2 = (1u64 << 32) | 2;
+-        GPU_GEN.store(g2, std::sync::atomic::Ordering::Release);
+-        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g2, false)), "GPU write forces re-upload");
+-        rw.mark_uploaded_with_gpu_gen(tag42, g2);
+-        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag42, g2, true)));
+-
+-        // Cross-process CPU write bumps IOSurfaceGetSeed -> re-upload!
+-        rw.set_seed(43);
+-        let tag43 = 43u64 | (1u64 << 63);
+-        assert_eq!(rw.check_uploaded(Some(&counters)), Some((tag43, g2, false)), "CPU write forces re-upload");
+     }
+-
+     #[test]
+     fn stack_barriers_inline_and_spill() {
+         let mut sb = StackBarriers::new();
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index e03a08ad4..2abb56bfd 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2641,6 +2641,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+     order_fills(core, &uploads);
+     // What the uploads wrote is visible to every command after them, and to the host once the
+     // submission completes: one barrier, at the end of the last.
++    let mut committed_seed_uploads: Vec<(Arc<crate::texture::OverSeedState>, u64, u64)> = Vec::new();
+     if let Some((last, earlier)) = uploads.split_last_mut() {
+         for upload in earlier {
+             times::end_own(device, upload.command, upload.stamps);
+@@ -2664,7 +2665,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         };
+         for (img, st, tag, gpu_gen) in &seed_uploads {
+             if overs.iter().any(|c| c.image == *img) {
+-                st.mark_uploaded_with_gpu_gen(*tag, *gpu_gen);
++                committed_seed_uploads.push((Arc::clone(st), *tag, *gpu_gen));
+             }
+         }
+         last.im_upload_bytes = last.im_upload_bytes.saturating_add(im_upload);
+@@ -2896,8 +2897,21 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                 break;
+             }
+         }
++        // M4.9 (#767 Fix #2): Publish OverSeedState strictly AFTER all vkQueueSubmit2 calls
++        // succeed while still holding `core.queues.runtime` (FIFO queue order + Reach::Host
++        // barrier ensures any later CB that observes `(tag, gpu_gen)` executes after our upload).
++        if ok.is_ok() {
++            for (st, tag, gpu_gen) in &committed_seed_uploads {
++                st.mark_uploaded_with_gpu_gen(*tag, *gpu_gen);
++            }
++        }
+         drop(queue);
+     }
++    if ok.is_err() {
++        for (_, st, _, _) in &seed_uploads {
++            st.invalidate();
++        }
++    }
+     match ok {
+         Ok(()) => {
+             // A command buffer that presents a drawable is scheduled now that the submission that
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 7a03a20c4..d1a717766 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -216,15 +216,17 @@ pub struct Texture {
+ ///   bit 63     : valid flag (1 once `set_seed` has been called)
+ ///   bits 62..32: 31-bit invalidation generation (bumped by `invalidate()`, rejects async submit ABA)
+ ///   bits 31..0 : host `IOSurfaceGetSeed()` value
++struct OverSeedInner {
++    current_seed: u64,
++    uploaded_seed: u64,
++    /// M4.8/M4.9 3D-4: kernel `SurfaceGenTable` generation at last submitted upload.
++    uploaded_gpu_gen: u64,
++}
++
+ pub(crate) struct OverSeedState {
+-    pub(crate) current_seed: std::sync::atomic::AtomicU64,
+-    pub(crate) uploaded_seed: std::sync::atomic::AtomicU64,
+-    /// M4.8 3D-4: kernel `SurfaceGenTable` generation at last upload for RW/Unknown Over textures.
+-    pub(crate) uploaded_gpu_gen: std::sync::atomic::AtomicU64,
++    inner: std::sync::Mutex<OverSeedInner>,
+     /// Backing imported `VkDeviceMemory` handle for querying `SurfaceGenTable`.
+     pub(crate) imported_host_mem: vk::DeviceMemory,
+-    /// True only when this texture is an imported host-memory `Over` texture without RT/write usage.
+-    pub(crate) read_only_imported: bool,
+ }
+ 
+ impl OverSeedState {
+@@ -232,117 +234,74 @@ impl OverSeedState {
+     const GEN_MASK: u64 = 0x7fff_ffffu64 << 32;
+     const SEED_MASK: u64 = 0xffff_ffffu64;
+ 
+-    pub(crate) fn new(read_only_imported: bool, imported_host_mem: vk::DeviceMemory) -> Self {
++    pub(crate) fn new(imported_host_mem: vk::DeviceMemory) -> Self {
+         Self {
+-            current_seed: std::sync::atomic::AtomicU64::new(0),
+-            uploaded_seed: std::sync::atomic::AtomicU64::new(0),
+-            uploaded_gpu_gen: std::sync::atomic::AtomicU64::new(0),
++            inner: std::sync::Mutex::new(OverSeedInner {
++                current_seed: 0,
++                uploaded_seed: 0,
++                uploaded_gpu_gen: 0,
++            }),
+             imported_host_mem,
+-            read_only_imported,
+         }
+     }
+ 
+     pub(crate) fn set_seed(&self, seed: u32) {
+-        let mut cur = self.current_seed.load(Ordering::Acquire);
+-        loop {
+-            let next = Self::VALID_BIT | (cur & Self::GEN_MASK) | u64::from(seed);
+-            match self.current_seed.compare_exchange_weak(
+-                cur,
+-                next,
+-                Ordering::AcqRel,
+-                Ordering::Acquire,
+-            ) {
+-                Ok(_) => return,
+-                Err(obs) => cur = obs,
+-            }
+-        }
++        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        inner.current_seed = Self::VALID_BIT | (inner.current_seed & Self::GEN_MASK) | u64::from(seed);
+     }
+ 
+     pub(crate) fn invalidate(&self) {
+-        let mut cur = self.current_seed.load(Ordering::Acquire);
+-        loop {
+-            let next_gen = (((cur >> 32) & 0x7fff_ffffu64).wrapping_add(1)) & 0x7fff_ffffu64;
+-            let next = (cur & (Self::VALID_BIT | Self::SEED_MASK)) | (next_gen << 32);
+-            match self.current_seed.compare_exchange_weak(
+-                cur,
+-                next,
+-                Ordering::AcqRel,
+-                Ordering::Acquire,
+-            ) {
+-                Ok(_) => break,
+-                Err(obs) => cur = obs,
+-            }
+-        }
+-        self.uploaded_seed.store(0, Ordering::Release);
+-    }
+-
+-    #[cfg(test)]
+-    pub(crate) fn is_current_uploaded(&self) -> Option<(u64, bool)> {
+-        self.check_uploaded(None).map(|(tag, _, skip)| (tag, skip))
++        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        let cur = inner.current_seed;
++        let next_gen = (((cur >> 32) & 0x7fff_ffffu64).wrapping_add(1)) & 0x7fff_ffffu64;
++        inner.current_seed = (cur & (Self::VALID_BIT | Self::SEED_MASK)) | (next_gen << 32);
++        inner.uploaded_seed = 0;
++        inner.uploaded_gpu_gen = 0;
+     }
+ 
+     /// Checks whether this `Over` shadow image already matches the backing IOSurface.
+-    /// Returns `Some((seed_tag, gpu_gen, already_uploaded))`:
+-    /// - Read-only imported textures use `IOSurfaceGetSeed()` alone (`gpu_gen = 0`).
+-    /// - RW / `MTLTextureUsageUnknown` imported textures (M4.8 3D-4) require BOTH unchanged
+-    ///   `IOSurfaceGetSeed()` AND unchanged nonzero kernel `SurfaceGenTable` `gpu_write_gen`.
++    /// M4.9 (#767 Fix #1 & #2): ALL imported `Over` textures (both RO and RW/Unknown) require
++    /// BOTH unchanged nonzero `IOSurfaceGetSeed()` AND unchanged nonzero kernel `SurfaceGenTable`
++    /// `gpu_write_gen`, because another process can GPU-render into a shared IOSurface without
++    /// bumping `IOSurfaceGetSeed()`. Returns `None` conservatively when the hook is absent or 0.
++    /// `self.inner` is never held across `call_turnip_surface_gen()`.
+     pub(crate) fn check_uploaded(
+         &self,
+         counters: Option<&crate::counters::Counters>,
+     ) -> Option<(u64, u64, bool)> {
+-        let cur = self.current_seed.load(Ordering::Acquire);
+-        if (cur & Self::VALID_BIT) == 0 {
+-            return None;
+-        }
+-        let up = self.uploaded_seed.load(Ordering::Acquire);
+-        if self.read_only_imported {
+-            return Some((cur, 0, up == cur));
+-        }
+         let c = counters?;
+         if !c.has_turnip_surface_gen_hook() || self.imported_host_mem == vk::DeviceMemory::null() {
+             return None;
+         }
+-        if up == cur {
+-            let up_gpu = self.uploaded_gpu_gen.load(Ordering::Acquire);
+-            let cur_gpu = c.call_turnip_surface_gen(self.imported_host_mem);
+-            if cur_gpu == 0 {
++        {
++            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++            if (inner.current_seed & Self::VALID_BIT) == 0 {
+                 return None;
+             }
+-            let still_same = up_gpu != 0
+-                && cur_gpu == up_gpu
+-                && self.uploaded_seed.load(Ordering::Acquire) == cur;
+-            return Some((cur, cur_gpu, still_same));
+         }
+         let cur_gpu = c.call_turnip_surface_gen(self.imported_host_mem);
+         if cur_gpu == 0 {
+             return None;
+         }
+-        Some((cur, cur_gpu, false))
+-    }
+-
+-    #[cfg(test)]
+-    pub(crate) fn mark_uploaded(&self, seed_tag: u64) {
+-        self.mark_uploaded_with_gpu_gen(seed_tag, 0);
++        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        let cur = inner.current_seed;
++        if (cur & Self::VALID_BIT) == 0 {
++            return None;
++        }
++        let already_uploaded = inner.uploaded_seed == cur
++            && inner.uploaded_gpu_gen != 0
++            && inner.uploaded_gpu_gen == cur_gpu;
++        Some((cur, cur_gpu, already_uploaded))
+     }
+ 
+     pub(crate) fn mark_uploaded_with_gpu_gen(&self, seed_tag: u64, gpu_gen: u64) {
+-        if (seed_tag & Self::VALID_BIT) == 0 {
+-            return;
+-        }
+-        if !self.read_only_imported && gpu_gen == 0 {
++        if (seed_tag & Self::VALID_BIT) == 0 || gpu_gen == 0 {
+             return;
+         }
+-        if self.current_seed.load(Ordering::Acquire) == seed_tag {
+-            self.uploaded_gpu_gen.store(gpu_gen, Ordering::Release);
+-            self.uploaded_seed.store(seed_tag, Ordering::Release);
+-            if self.current_seed.load(Ordering::Acquire) != seed_tag {
+-                let _ = self.uploaded_seed.compare_exchange(
+-                    seed_tag,
+-                    0,
+-                    Ordering::AcqRel,
+-                    Ordering::Relaxed,
+-                );
+-            }
++        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
++        if inner.current_seed == seed_tag {
++            inner.uploaded_seed = seed_tag;
++            inner.uploaded_gpu_gen = gpu_gen;
+         }
+     }
+ }
+@@ -2047,10 +2006,7 @@ impl Device {
+             place,
+             over_seed: named.as_ref().and_then(|n| match &n.form {
+                 Form::Copied(_) => n.buffer.host_import_range().map(|(mem, _, _, _)| {
+-                    let writable = usage.intersects(
+-                        TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE,
+-                    );
+-                    Arc::new(OverSeedState::new(!writable, mem))
++                    Arc::new(OverSeedState::new(mem))
+                 }),
+                 _ => None,
+             }),
