@@ -70,7 +70,7 @@ int main(int argc, const char **argv) {
         setpriority(PRIO_PROCESS, 0, 10);
         setenv("NATIVE_METAL_PRIMER", "1", 1);
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        NSString *executable = [SCPlugin stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+        NSString *executable = [SCResolvedPlugin() stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
         pluginHandle = dlopen(executable.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
         if (!device || !pluginHandle || !dlsym(pluginHandle, "nmb_runtime_build") || ![NSStringFromClass([device class]) isEqual:@"NativeBridgeMetalDevice"]) {
             saveState(@"failed", {}, {}, @"AdrenoMetal is unavailable");
@@ -80,8 +80,10 @@ int main(int argc, const char **argv) {
         prime::progress = [](const std::string &library, const std::string &function) {
             saveState(prime::stopping() ? @"stopping" : @"running", library, function);
         };
-        prime::run(device, SCStorage.fileSystemRepresentation, 0,
-                   "/Library/GPUBundles/NativeAdrenoMetal.primelist", true);
+        const char *primeList = access("/System/Library/Extensions/NativeAdrenoMetal.primelist", R_OK) == 0
+            ? "/System/Library/Extensions/NativeAdrenoMetal.primelist"
+            : "/Library/GPUBundles/NativeAdrenoMetal.primelist";
+        prime::run(device, SCStorage.fileSystemRepresentation, 0, primeList, true);
         activity.end();
         fprintf(stderr, "Shader Cache - restored normal idle sleep policy\n");
         saveState(prime::stopping() ? @"stopped" : native_prime_pass_complete == 1 ? @"complete" : @"incomplete");
