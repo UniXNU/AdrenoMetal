@@ -410,6 +410,21 @@ static id deviceForPort(unsigned port) {
         // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
         if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
         else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");
+        // M4.7 opt-in: exact-height linear layout for explicit-modifier COLOR_ATTACHMENT images (default 0).
+        if (bootArgSet("tu-linear-exact-h-rt=1") || bootArgSet("tu-rt-h=1"))
+            setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
+        else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT");
+        // M4.7 A/B toggle: force inline encoding on caller thread (gEncodeThread=0, default 0).
+        if (bootArgSet("m2v-inline-encode=1") || bootArgSet("m2v-inline=1"))
+            setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
+        else unsetenv("METAL2VULKAN_INLINE_ENCODE");
+        // M4.7 kill-switches (all default ON = 1; =0 disables).
+        if (bootArgSet("m2v-dontcare-store=0")) setenv("METAL2VULKAN_DONTCARE_STORE", "0", 1);
+        else unsetenv("METAL2VULKAN_DONTCARE_STORE");
+        if (bootArgSet("m2v-over-directional=0")) setenv("METAL2VULKAN_OVER_DIRECTIONAL", "0", 1);
+        else unsetenv("METAL2VULKAN_OVER_DIRECTIONAL");
+        if (bootArgSet("m2v-over-seed-skip=0")) setenv("METAL2VULKAN_OVER_SEED_SKIP", "0", 1);
+        else unsetenv("METAL2VULKAN_OVER_SEED_SKIP");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {

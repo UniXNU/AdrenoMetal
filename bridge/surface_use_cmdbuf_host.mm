@@ -46,6 +46,10 @@ static std::mutex gMockLock;
 static std::deque<NmbCommandBuffer *> gPendingCommits;
 static std::atomic<bool> gFailNextCommit{false};
 static std::atomic<uint64_t> gCpuProfQueried{0};
+static std::atomic<uint64_t> gSeedUpdateCount{0};
+static std::atomic<uint32_t> gLastSeedSeen{0};
+static std::atomic<uint64_t> gSetBytesChecks{0};
+static std::atomic<uint64_t> gSetBytesBad{0};
 static const char *gLastErr = "mock error";
 
 static bool completePendingAt(size_t idx) {
@@ -85,6 +89,12 @@ bool nmb_device_phase1_im_report(const NmbDevice *, uint64_t *, uint32_t, uint32
 bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *, uint32_t, uint32_t *w) { if (w) *w = 0; return false; }
 bool nmb_device_phase1_ic3_detail(const NmbDevice *, uint64_t *, uint32_t, uint32_t *w) { if (w) *w = 0; return false; }
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*)(const void *), void (*)(uint64_t)) { return true; }
+bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*)(void *, uint32_t, bool, bool)) { return true; }
+bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
+    if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
+    if (w) *w = (out && cap >= 6) ? 6 : 0;
+    return out && cap >= 6;
+}
 bool nmb_device_set_darwin_submit_manifest(const NmbDevice *, bool) { return true; }
 uint64_t nmb_device_purge(const NmbDevice *, uint32_t, uint64_t) { return 0; }
 uint64_t nmb_device_purge_pending(const NmbDevice *) { return 0; }
@@ -150,6 +160,10 @@ NmbTexture *nmb_texture_new_view(NmbTexture *base, uint64_t format, uint64_t kin
     return t;
 }
 void nmb_texture_release(NmbTexture *t) { delete t; }
+void nmb_texture_set_surface_seed(const NmbTexture *, uint32_t seed) {
+    gSeedUpdateCount.fetch_add(1, std::memory_order_relaxed);
+    gLastSeedSeen.store(seed, std::memory_order_relaxed);
+}
 void nmb_texture_describe(const NmbTexture *t, struct NmbTextureDescriptor *out) {
     if (t && out) *out = t->desc;
 }
@@ -325,7 +339,21 @@ void nmb_heap_unhold(const NmbHeap *) {}
 bool nmb_encoder_memory_barrier(NmbEncoder *, uint64_t after_stages, uint64_t before_stages) { return true; }
 bool nmb_encoder_set_buffer(NmbEncoder *, uint32_t stage, NmbBuffer *, uint64_t offset, uint32_t index) { return true; }
 bool nmb_encoder_set_buffer_offset(NmbEncoder *, uint32_t stage, uint64_t offset, uint32_t index) { return true; }
-bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size_t length, uint32_t index) { return true; }
+bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size_t length, uint32_t index) {
+    (void)stage; (void)index;
+    if (bytes && length >= 16) {
+        const uint8_t *b = (const uint8_t *)bytes;
+        const uint8_t tag = b[0];
+        for (size_t i = 0; i < length; ++i) {
+            if (b[i] != (uint8_t)(tag + i)) {
+                gSetBytesBad.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        gSetBytesChecks.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
 bool nmb_encoder_set_sampler(NmbEncoder *, uint32_t stage, NmbSampler *, uint32_t index) { return true; }
 NmbRenderPipeline *nmb_tile_pipeline_new(NmbDevice *, const NmbTilePipelineDescriptor *, const struct NmbPipelineOptions *options) { return nullptr; }
 bool nmb_render_tile_size(NmbEncoder *, uint64_t *size) { return true; }
@@ -544,11 +572,19 @@ int main() {
             id<MTLTexture> tex = [dev newTextureWithDescriptor:makeDesc() iosurface:s plane:0];
             CHECK(tex != nil, "T3 newTexture");
 
-            // 3a. Uncommitted CB dropped in @autoreleasepool -> dealloc must disown once gEncodeThread finishes its batch!
+            // 3a. Uncommitted CB dropped in @autoreleasepool -> dealloc must disown once pending batch flushes!
             @autoreleasepool {
                 id<MTLCommandBuffer> uncommitted = [q commandBuffer];
                 encodeUse(uncommitted, tex);
                 CHECK(IOSurfaceIsInUse(s), "T3a uncommitted CB own: marks surface in use");
+            }
+            // M4.7: endEncoding no longer flushes per-pass; flush via an empty CB commit (like next frame) to drain tBatch.
+            @autoreleasepool {
+                id<MTLCommandBuffer> fl = [q commandBuffer];
+                [fl commit];
+                CHECK(waitForPending(1), "T3a flush CB submitted");
+                CHECK(completePendingAt(0), "T3a complete flush CB");
+                [fl waitUntilCompleted];
             }
             for (int w = 0; w < 200 && IOSurfaceIsInUse(s); ++w) usleep(1000);
             CHECK(!IOSurfaceIsInUse(s), "T3a uncommitted CB dealloc MUST decrement surface use count");
@@ -582,6 +618,69 @@ int main() {
 
             CFRelease(s);
             std::printf("PASS: Edge Test 3 (uncommitted CB dealloc + locally refused CB + failed commit)\n");
+        }
+
+        // =====================================================================
+        // M4.7 Test 5: Switch S1-S5 (HandoffQueue/OwnedWord + OwnMemo + Inline setBytes
+        //              + NBRenderEncoder object_pool reuse + PassCache nil-skip + IOSurfaceGetSeed)
+        // =====================================================================
+        {
+            IOSurfaceRef s = makeSurface();
+            CHECK(s != nullptr, "T5 makeSurface");
+            gSeedUpdateCount.store(0);
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:makeDesc() iosurface:s plane:0];
+            CHECK(tex != nil, "T5 newTexture");
+            CHECK(gSeedUpdateCount.load() == 1, "T5 initial IOSurfaceGetSeed must be forwarded on texture creation");
+            const uint32_t seed0 = gLastSeedSeen.load();
+
+            std::vector<uintptr_t> uniqueEncoders;
+            gSetBytesChecks.store(0);
+            gSetBytesBad.store(0);
+            for (int iter = 0; iter < 100; ++iter) {
+                if (iter == 50) {
+                    IOSurfaceLock(s, 0, nullptr);
+                    *(uint32_t *)IOSurfaceGetBaseAddress(s) = 0x12345678u;
+                    IOSurfaceUnlock(s, 0, nullptr);
+                }
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = tex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    CHECK(enc != nil, "T5 renderCommandEncoder");
+                    uintptr_t addr = (uintptr_t)(__bridge void *)enc;
+                    if (std::find(uniqueEncoders.begin(), uniqueEncoders.end(), addr) == uniqueEncoders.end())
+                        uniqueEncoders.push_back(addr);
+
+                    uint8_t vbytes[128], fbytes[256];
+                    for (size_t k = 0; k < sizeof vbytes; ++k) vbytes[k] = (uint8_t)((iter & 0xff) + k);
+                    for (size_t k = 0; k < sizeof fbytes; ++k) fbytes[k] = (uint8_t)(((iter + 7) & 0xff) + k);
+                    [enc setVertexBytes:vbytes length:sizeof vbytes atIndex:0];
+                    [enc setFragmentBytes:fbytes length:sizeof fbytes atIndex:0];
+                    [enc setFragmentTexture:tex atIndex:0];
+                    [enc setFragmentTexture:tex atIndex:1];
+                    [enc setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
+                    [enc setScissorRect:(MTLScissorRect){0, 0, 64, 64}];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    [enc endEncoding];
+                    [cb commit];
+                    CHECK(waitForPending(1), "T5 CB submitted");
+                    CHECK(completePendingAt(0), "T5 CB completed");
+                    [cb waitUntilCompleted];
+                }
+            }
+            CHECK(gSetBytesBad.load() == 0, "T5 inline setBytes payload must be 100% bit-exact");
+            CHECK(gSetBytesChecks.load() == 200, "T5 expected 200 inline setBytes calls verified");
+            CHECK(uniqueEncoders.size() <= 4, "T5 NBRenderEncoder Switch object_pool must recycle instances (<=4 unique across 100 passes)");
+            CHECK(gSeedUpdateCount.load() == 2 && gLastSeedSeen.load() != seed0,
+                  "T5 IOSurfaceGetSeed must forward on creation + 1 CPU bump only (skip 99 unchanged binds)");
+            CHECK(!IOSurfaceIsInUse(s), "T5 surface cleanly released after 100 passes");
+            CFRelease(s);
+            std::printf("PASS: M4.7 Test 5 (pool unique=%zu/100, inline setBytes=%llu/200 ok, seedUpdates=%llu)\n",
+                        uniqueEncoders.size(), (unsigned long long)gSetBytesChecks.load(),
+                        (unsigned long long)gSeedUpdateCount.load());
         }
 
         if (getenv("METAL2VULKAN_CPU_PROF") && strcmp(getenv("METAL2VULKAN_CPU_PROF"), "1") == 0) {

@@ -239,6 +239,8 @@ size_t nmb_function_attribute_at(const NmbFunction *, uint32_t at, char *name, s
 bool nmb_render_set_viewports(NmbEncoder *, const double *values, size_t count);
 bool nmb_render_set_scissors(NmbEncoder *, const uint64_t *values, size_t count);
 void nmb_texture_release(NmbTexture *);
+/* M4.7: update host IOSurfaceGetSeed() generation on this texture for Over seed-skip. */
+void nmb_texture_set_surface_seed(const NmbTexture *, uint32_t seed);
 void nmb_texture_describe(const NmbTexture *, struct NmbTextureDescriptor *out);
 bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row,
                          uint64_t bytes_per_image, uint64_t length);
@@ -512,6 +514,8 @@ bool nmb_device_phase1_ic3_detail(const NmbDevice *, uint64_t *out, uint32_t max
 bool nmb_command_buffer_cpu_prof(const NmbCommandBuffer *, uint64_t *out24);
 /* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
+bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*hook)(void *, uint32_t, bool, bool));
+bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 bool nmb_device_set_darwin_submit_manifest(const NmbDevice *, bool enabled);
 bool nmb_device_phase1_im_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *out, uint32_t max_entries, uint32_t *out_entries);

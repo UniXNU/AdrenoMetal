@@ -1400,6 +1400,14 @@ pub extern "C" fn nmb_texture_release(texture: *mut NmbTexture) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_set_surface_seed(texture: *const NmbTexture, seed: u32) {
+    let _ = guard((), || {
+        get(texture)?.0.slot()?.set_surface_seed(seed);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut NmbTextureDescriptor) {
     guard((), || {
         let t = get(texture)?.0.slot()?;
@@ -3843,6 +3851,40 @@ pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
     guard(false, || {
         // SAFETY: host frontend passes symbols resolved from the loaded Turnip dylib.
         unsafe { get(device)?.0.counters().set_phase1_turnip_hooks(set_pass_tag, set_submit_seq); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_store_dontcare_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, bool, bool)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_store_dontcare_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_m47_stats(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 < 6 {
+            return Ok(false);
+        }
+        let stats = get(device)?.0.counters().phase1_m47_stats();
+        unsafe {
+            std::ptr::copy_nonoverlapping(stats.as_ptr(), out, 6);
+            if !out_written.is_null() {
+                *out_written = 6;
+            }
+        }
         Ok(true)
     })
 }

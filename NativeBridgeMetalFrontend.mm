@@ -37,7 +37,16 @@
 #include <mach-o/loader.h>
 #include <execinfo.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_act.h>
+#include <mach/thread_policy.h>
+#include <os/lock.h>
+#include <string_view>
+#include <type_traits>
 #include <thread>
+
+extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
@@ -245,12 +254,35 @@ static inline uint64_t cpuProfThreadCpuNs() {return clock_gettime_nsec_np(CLOCK_
 struct CpuProfFront {
  bool active=false;
  uint64_t callerStartNs=0,callerCpuStartNs=0,callerCommitNs=0,callerCpuCommitNs=0;
+ uint64_t metalStartNs=0,callerMetalNs=0;
  uint64_t noteFmtStartNs=0,flushStartNs=0,flushCallsStart=0,endEncFlushStart=0;
  uint64_t objcOwnNs=0,objcOwnCalls=0,objcNoteFmtNs=0,objcMakeEncNs=0;
  uint64_t objcFlushNs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesNs=0;
  uint64_t encQueueWaitNs=0,encWallNs=0,encCpuNs=0,encBatches=0;
 };
 static thread_local uint64_t tCpuProfNoteFmtNs=0,tCpuProfFlushNs=0,tCpuProfFlushCalls=0,tCpuProfEndEncFlushes=0;
+static thread_local uint64_t tCpuProfMetalNs=0;
+static thread_local uint32_t tCpuProfMetalDepth=0;
+struct MetalTimeScope {
+ bool active;
+ uint64_t t0;
+ inline MetalTimeScope() : active(false), t0(0) {
+  if (__builtin_expect(cpuProfOn(), 0)) {
+   if (tCpuProfMetalDepth++ == 0) {
+    active = true;
+    t0 = cpuProfNowNs();
+   }
+  }
+ }
+ inline ~MetalTimeScope() {
+  if (__builtin_expect(active, 0)) {
+   tCpuProfMetalNs += (cpuProfNowNs() - t0);
+   tCpuProfMetalDepth--;
+  } else if (__builtin_expect(cpuProfOn() && tCpuProfMetalDepth > 0, 0)) {
+   tCpuProfMetalDepth--;
+  }
+ }
+};
 // Single-writer counters updated strictly on gEncodeThread between consecutive CB submits.
 struct EncThreadProfState {
  uint64_t queueWaitNs=0,wallNs=0,cpuNs=0,batches=0;
@@ -260,7 +292,7 @@ struct EncThreadProfState {
 static EncThreadProfState gEncProf;
 struct CpuProfTier {
  uint64_t submits=0,passes=0,vkBegins=0,draws=0,vkSetCalls=0,vkBarriers=0;
- uint64_t callerWallNs=0,callerCpuNs=0,objcOwnNs=0,objcOwnCalls=0,objcNoteFmtNs=0,objcMakeEncNs=0;
+ uint64_t callerWallNs=0,callerCpuNs=0,callerMetalNs=0,objcOwnNs=0,objcOwnCalls=0,objcNoteFmtNs=0,objcMakeEncNs=0;
  uint64_t objcFlushNs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesNs=0;
  uint64_t encQueueWaitNs=0,encWallNs=0,encCpuNs=0,encBatches=0;
  uint64_t m2vPassBeginNs=0,m2vStateDescNs=0,m2vBarrierPlanNs=0,m2vPassEndNs=0,m2vFinishNs=0,obs3RecordNs=0;
@@ -269,7 +301,7 @@ struct CpuProfTier {
 };
 struct CpuProfSample {
  uint64_t uptimeUs=0,submitSeq=0,passes=0,vkBegins=0,draws=0,vkSetCalls=0,vkBarriers=0;
- uint64_t callerWallUs=0,callerCpuUs=0,objcOwnUs=0,objcOwnCalls=0,objcNoteFmtUs=0,objcMakeEncUs=0;
+ uint64_t callerWallUs=0,callerCpuUs=0,callerMetalUs=0,objcOwnUs=0,objcOwnCalls=0,objcNoteFmtUs=0,objcMakeEncUs=0;
  uint64_t objcFlushUs=0,objcFlushCalls=0,objcEndEncFlushes=0,flushSurfacesUs=0;
  uint64_t encQueueWaitUs=0,encWallUs=0,encCpuUs=0,encBatches=0;
  uint64_t m2vPassBeginUs=0,m2vStateDescUs=0,m2vBarrierPlanUs=0,m2vPassEndUs=0,m2vFinishUs=0,obs3RecordUs=0;
@@ -291,7 +323,7 @@ static void cpuProfRecordCompleted(const CpuProfFront &f,const uint64_t m[24]) {
  std::lock_guard<std::mutex> lock(gCpuProfLock);
  CpuProfTier &t=gCpuProfTiers[tier];
  t.submits+=1;t.passes+=passes;t.vkBegins+=m[1];t.draws+=m[2];t.vkSetCalls+=m[3];t.vkBarriers+=m[4];
- t.callerWallNs+=cWall;t.callerCpuNs+=cCpu;t.objcOwnNs+=f.objcOwnNs;t.objcOwnCalls+=f.objcOwnCalls;
+ t.callerWallNs+=cWall;t.callerCpuNs+=cCpu;t.callerMetalNs+=f.callerMetalNs;t.objcOwnNs+=f.objcOwnNs;t.objcOwnCalls+=f.objcOwnCalls;
  t.objcNoteFmtNs+=f.objcNoteFmtNs;t.objcMakeEncNs+=f.objcMakeEncNs;
  t.objcFlushNs+=f.objcFlushNs;t.objcFlushCalls+=f.objcFlushCalls;t.objcEndEncFlushes+=f.objcEndEncFlushes;
  t.flushSurfacesNs+=f.flushSurfacesNs;
@@ -307,7 +339,7 @@ static void cpuProfRecordCompleted(const CpuProfFront &f,const uint64_t m[24]) {
   gCpuProfLastSampleUs=upUs;
   CpuProfSample &s=gCpuProfSamples[gCpuProfSampleCount++];
   s.uptimeUs=upUs;s.submitSeq=m[17];s.passes=passes;s.vkBegins=m[1];s.draws=m[2];s.vkSetCalls=m[3];s.vkBarriers=m[4];
-  s.callerWallUs=cWall/1000;s.callerCpuUs=cCpu/1000;s.objcOwnUs=f.objcOwnNs/1000;s.objcOwnCalls=f.objcOwnCalls;
+  s.callerWallUs=cWall/1000;s.callerCpuUs=cCpu/1000;s.callerMetalUs=f.callerMetalNs/1000;s.objcOwnUs=f.objcOwnNs/1000;s.objcOwnCalls=f.objcOwnCalls;
   s.objcNoteFmtUs=f.objcNoteFmtNs/1000;s.objcMakeEncUs=f.objcMakeEncNs/1000;
   s.objcFlushUs=f.objcFlushNs/1000;s.objcFlushCalls=f.objcFlushCalls;s.objcEndEncFlushes=f.objcEndEncFlushes;
   s.flushSurfacesUs=f.flushSurfacesNs/1000;
@@ -1217,6 +1249,8 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
 @property(nonatomic) NSUInteger heapOffset;
 @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+@property(nonatomic) uint32_t lastSurfaceSeed;
+@property(nonatomic) BOOL hasSurfaceSeed;
 - (void)countUse;
 @end
 // The render server counts the surfaces it uses in flight. By default (m2v-surface-use-cmdbuf=1)
@@ -2356,10 +2390,16 @@ struct SingleSampleCopy {
  uint64_t sourceLevel,sourceSlice,destinationLevel,destinationSlice;
  std::array<uint64_t,3> sourceOrigin,destinationOrigin,size;
 };
-@interface NBEncoder : NBObject
+struct DrawStateNote;
+@interface NBEncoder : NBObject {
+@public
+ NmbEncoder *_handle;
+ std::vector<SingleSampleCopy> *_resolveCopies;
+ DrawStateNote *_drawNote;
+}
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
-@property(nonatomic) std::vector<SingleSampleCopy> resolveCopies;
+- (bool)check:(bool)ok what:(const char *)what;
 @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
 // NATIVE_METAL_DUMP_CB: what is bound (stage << 8 | index: an [buffer, offset] pair or the bytes), the pipeline and depth/stencil state
 // set, and how many draws so far.
@@ -2457,13 +2497,365 @@ static void dumpNote(NBCommandBuffer *commandBuffer,NSMutableArray *into,id text
 // on 40% more CPU a frame). Switches read when a process starts: /private/var/ngpu/debug/encode-thread puts every process on one,
 // no-encode-thread none.
 static const bool gEncodeThread=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
+                                !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&
                                 (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
-// One thread of its own runs the work, in batches a calling thread hands over at 64 calls, at an encoder's end, at a commit and before a
-// wait: a dispatch queue took a call at a time and woke one of the pool's threads for each, a cost above a cheap call's own (GFXBench's
-// Driver Overhead 2 drew 16% fewer frames on 60% more CPU a frame), and spread the work over half a dozen threads.
-// A call is a C++ closure (it holds what it uses as the call made it; an object strongly, `self` too) moved into its batch's own memory
-// and run and destroyed there: a block per call cost a heap copy, the block runtime and a free on the other thread (6% of the thread's
-// busy time in an App Library swipe went to releasing a batch's blocks). Batches go back to the calling side to be filled again.
+
+// M4.7 Switch S1: Lock-free ulock wait primitives (ChangeWord + UL_UNFAIR_LOCK OwnedWord with RT turnstile donation)
+// and lock-free MPSC HandoffQueue (ported from ios-on-switch-lmao TegraGM20BMetal).
+namespace m47_sync {
+class ChangeWord {
+public:
+ void changed() {
+  word_.fetch_add(1, std::memory_order_seq_cst);
+  if (waiters_.load(std::memory_order_seq_cst))
+   __ulock_wake(kCompareAndWait | kWakeAll | kNoErrno, &word_, 0);
+ }
+ template <typename Done> void waitOnce(Done &&done) {
+  waiters_.fetch_add(1, std::memory_order_seq_cst);
+  const uint32_t seen = word_.load(std::memory_order_seq_cst);
+  if (!done())
+   __ulock_wait(kCompareAndWait | kNoErrno, &word_, seen, 0);
+  waiters_.fetch_sub(1, std::memory_order_relaxed);
+ }
+private:
+ static constexpr uint32_t kCompareAndWait = 1, kWakeAll = 0x100, kNoErrno = 0x1000000;
+ std::atomic<uint32_t> word_{0}, waiters_{0};
+};
+
+class OwnedWord {
+public:
+ void setOwner(uint32_t owner) {
+  const uint32_t prev = owner_.exchange(owner, std::memory_order_seq_cst);
+  if (prev != owner && waiters_.load(std::memory_order_seq_cst))
+   __ulock_wake(kUnfairLock | kWakeAll | kWakeAllowNonOwner | kNoErrno, &owner_, 0);
+ }
+ void clear() { setOwner(0); }
+ void wakeWaiters() {
+  if (waiters_.load(std::memory_order_seq_cst))
+   __ulock_wake(kUnfairLock | kWakeAll | kWakeAllowNonOwner | kNoErrno, &owner_, 0);
+ }
+ bool hasOwner() const { return owner_.load(std::memory_order_acquire) != 0; }
+ template <typename Done> bool waitOnce(Done &&done) {
+  const uint32_t self = currentOwner();
+  waiters_.fetch_add(1, std::memory_order_seq_cst);
+  const uint32_t seen = owner_.load(std::memory_order_seq_cst);
+  bool waited = false;
+  if (!done() && seen != 0 && seen != self) {
+   const int r = __ulock_wait(kUnfairLock | kNoErrno, &owner_, seen, 0);
+   if (r >= 0 || r == -EINTR || r == -EFAULT) waited = true;
+  }
+  waiters_.fetch_sub(1, std::memory_order_relaxed);
+  return waited;
+ }
+ static uint32_t currentOwner() { return uint32_t(pthread_mach_thread_np(pthread_self())); }
+private:
+ static constexpr uint32_t kUnfairLock = 2, kWakeAll = 0x100, kWakeAllowNonOwner = 0x400, kNoErrno = 0x1000000;
+ std::atomic<uint32_t> owner_{0}, waiters_{0};
+};
+
+template <typename T> class HandoffQueue {
+ static constexpr uint32_t kNone = ~0u, kFirstChunk = 8, kChunks = 24;
+ static constexpr uint32_t kCompareAndWait = 1, kWakeAll = 0x100, kNoErrno = 0x1000000;
+ struct Node {
+  T item{};
+  Node *next = nullptr;
+  std::atomic<uint32_t> spareNext{kNone};
+  uint32_t index = 0;
+ };
+public:
+ HandoffQueue() = default;
+ ~HandoffQueue() {
+  for (std::atomic<Node *> &chunk : chunks_) delete[] chunk.load(std::memory_order_relaxed);
+ }
+ void push(T &&item, bool wake = true) {
+  Node *node = spare();
+  node->item = std::move(item);
+  count_.fetch_add(1, std::memory_order_relaxed);
+  node->next = given_.load(std::memory_order_relaxed);
+  while (!given_.compare_exchange_weak(node->next, node, std::memory_order_seq_cst, std::memory_order_relaxed)) {}
+  if (wake) signal();
+ }
+ T &front() {
+  take();
+  while (!head_) {
+   waitForever();
+   take();
+  }
+  return head_->item;
+ }
+ T *peek() {
+  take();
+  return head_ ? &head_->item : nullptr;
+ }
+ void pop() {
+  Node *node = head_;
+  head_ = node->next;
+  if (!head_) tail_ = nullptr;
+  node->item = T();
+  uint64_t h = spare_.load(std::memory_order_relaxed);
+  do node->spareNext.store(uint32_t(h), std::memory_order_relaxed);
+  while (!spare_.compare_exchange_weak(h, pack(node->index, uint32_t(h >> 32) + 1),
+                                       std::memory_order_release, std::memory_order_relaxed));
+  count_.fetch_sub(1, std::memory_order_release);
+ }
+ size_t size() const { return count_.load(std::memory_order_acquire); }
+private:
+ static uint64_t pack(uint32_t index, uint32_t count) { return (uint64_t(count) << 32) | index; }
+ static uint32_t chunkOf(uint32_t index) { return 31u - uint32_t(__builtin_clz(index / kFirstChunk + 1u)); }
+ static uint32_t chunkStart(uint32_t chunk) { return kFirstChunk * ((1u << chunk) - 1u); }
+ Node *nodeAt(uint32_t index) {
+  const uint32_t chunk = chunkOf(index);
+  return &chunks_[chunk].load(std::memory_order_acquire)[index - chunkStart(chunk)];
+ }
+ Node *spare() {
+  uint64_t h = spare_.load(std::memory_order_acquire);
+  for (;;) {
+   const uint32_t index = uint32_t(h);
+   if (index == kNone) return made();
+   Node *node = nodeAt(index);
+   const uint32_t next = node->spareNext.load(std::memory_order_relaxed);
+   if (spare_.compare_exchange_weak(h, pack(next, uint32_t(h >> 32) + 1),
+                                    std::memory_order_acq_rel, std::memory_order_acquire))
+    return node;
+  }
+ }
+ Node *made() {
+  const uint32_t index = made_.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t chunk = chunkOf(index);
+  Node *nodes = chunks_[chunk].load(std::memory_order_acquire);
+  if (!nodes) {
+   Node *fresh = new Node[kFirstChunk << chunk];
+   if (chunks_[chunk].compare_exchange_strong(nodes, fresh, std::memory_order_acq_rel, std::memory_order_acquire))
+    nodes = fresh;
+   else
+    delete[] fresh;
+  }
+  Node *node = &nodes[index - chunkStart(chunk)];
+  node->index = index;
+  return node;
+ }
+ void take() {
+  if (!given_.load(std::memory_order_seq_cst)) return;
+  Node *given = given_.exchange(nullptr, std::memory_order_acquire);
+  Node *first = nullptr, *last = given;
+  while (given) {
+   Node *next = given->next;
+   given->next = first;
+   first = given;
+   given = next;
+  }
+  if (tail_) tail_->next = first;
+  else head_ = first;
+  tail_ = last;
+ }
+ void signal() {
+  if (wakeState_.exchange(1, std::memory_order_seq_cst) == 2)
+   __ulock_wake(kCompareAndWait | kWakeAll | kNoErrno, &wakeState_, 0);
+ }
+ void waitForever() {
+  uint32_t expected = 1;
+  if (wakeState_.compare_exchange_strong(expected, 0, std::memory_order_seq_cst, std::memory_order_relaxed))
+   return;
+  for (;;) {
+   expected = 0;
+   if (!wakeState_.compare_exchange_strong(expected, 2, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+    wakeState_.store(0, std::memory_order_seq_cst);
+    return;
+   }
+   (void)__ulock_wait(kCompareAndWait | kNoErrno, &wakeState_, 2, 0);
+   if (wakeState_.exchange(0, std::memory_order_seq_cst) == 1)
+    return;
+  }
+ }
+ std::atomic<Node *> given_{nullptr};
+ std::atomic<uint64_t> spare_{pack(kNone, 0)};
+ std::atomic<uint32_t> made_{0};
+ std::atomic<Node *> chunks_[kChunks]{};
+ std::atomic<size_t> count_{0};
+ Node *head_ = nullptr, *tail_ = nullptr;
+ std::atomic<uint32_t> wakeState_{0};
+};
+
+// M4.7 Switch S2: 64-entry direct-mapped ownership memo inside NBCommandBuffer (0 heap allocs).
+struct OwnMemo {
+ static constexpr size_t kSize = 64;
+ const void *slots[kSize] = {};
+ inline void clear() { memset(slots, 0, sizeof slots); }
+ inline bool hitOrInsert(const void *p) {
+  const uintptr_t k = reinterpret_cast<uintptr_t>(p);
+  const size_t idx = ((k >> 4) ^ (k >> 10)) & (kSize - 1);
+  if (slots[idx] == p) return true;
+  slots[idx] = p;
+  return false;
+ }
+};
+} // namespace m47_sync
+
+// M4.7 Switch S5: Runtime-introspected ObjC struct layout parser (ported from ios-on-switch-lmao objc_layout.h)
+// to skip nil attachments in MTLRenderPassDescriptorInternal with zero lazy ObjC descriptor allocations.
+namespace m47_objc {
+struct Field {
+ std::string_view name;
+ size_t offset, size;
+ char kind;
+};
+struct Cursor {
+ std::string_view s;
+ size_t at = 0;
+ char peek() const { return at < s.size() ? s[at] : '\0'; }
+};
+static inline size_t alignUp(size_t v, size_t a) { return a ? (v + a - 1) / a * a : v; }
+static bool parse(Cursor &c, size_t &size, size_t &align, std::vector<Field> *fields);
+static inline bool quoted(Cursor &c, std::string_view &name) {
+ if (c.peek() != '"') return false;
+ const size_t end = c.s.find('"', c.at + 1);
+ if (end == std::string_view::npos) return false;
+ name = c.s.substr(c.at + 1, end - c.at - 1);
+ c.at = end + 1;
+ return true;
+}
+static inline bool body(Cursor &c, char close, bool isUnion, size_t &size, size_t &align, std::vector<Field> *fields) {
+ size = 0; align = 1;
+ while (c.peek() != close) {
+  if (!c.peek()) return false;
+  std::string_view name;
+  quoted(c, name);
+  size_t fieldSize = 0, fieldAlign = 1;
+  const char kind = c.peek();
+  if (!parse(c, fieldSize, fieldAlign, nullptr)) return false;
+  const size_t offset = isUnion ? 0 : alignUp(size, fieldAlign);
+  if (fields) fields->push_back({name, offset, fieldSize, kind});
+  size = isUnion ? (fieldSize > size ? fieldSize : size) : offset + fieldSize;
+  align = fieldAlign > align ? fieldAlign : align;
+ }
+ c.at++;
+ size = alignUp(size, align);
+ return true;
+}
+static bool parse(Cursor &c, size_t &size, size_t &align, std::vector<Field> *fields) {
+ while (c.peek() && std::string_view("rnNoORVA").find(c.peek()) != std::string_view::npos) c.at++;
+ const char code = c.peek();
+ c.at++;
+ switch (code) {
+  case 'c': case 'C': case 'B': size = align = 1; return true;
+  case 's': case 'S': size = align = 2; return true;
+  case 'i': case 'I': case 'l': case 'L': case 'f': size = align = 4; return true;
+  case 'q': case 'Q': case 'd': case '*': case '#': case ':': size = align = 8; return true;
+  case '@': {
+   size = align = 8;
+   if (c.peek() == '?') { c.at++; return true; }
+   if (c.peek() == '"') {
+    const size_t end = c.s.find('"', c.at + 1);
+    if (end == std::string_view::npos) return false;
+    const char after = end + 1 < c.s.size() ? c.s[end + 1] : '\0';
+    if (after == '"' || after == '}' || after == ')' || after == ']' || after == '\0') c.at = end + 1;
+   }
+   return true;
+  }
+  case '^': {
+   size = align = 8;
+   if (c.peek() == '?') { c.at++; return true; }
+   if (c.peek() == '{' || c.peek() == '(') {
+    int depth = 0;
+    do {
+     const char ch = c.peek();
+     depth += (ch == '{' || ch == '(');
+     depth -= (ch == '}' || ch == ')');
+     c.at++;
+    } while (depth && c.peek());
+    return depth == 0;
+   }
+   size_t s2 = 0, a2 = 1;
+   return parse(c, s2, a2, nullptr);
+  }
+  case '[': {
+   size_t count = 0;
+   while (c.peek() >= '0' && c.peek() <= '9') { count = count * 10 + size_t(c.peek() - '0'); c.at++; }
+   size_t elem = 0, ea = 1;
+   if (!parse(c, elem, ea, nullptr) || c.peek() != ']') return false;
+   c.at++;
+   size = elem * count; align = ea;
+   return true;
+  }
+  case '{': case '(': {
+   const char close = code == '{' ? '}' : ')';
+   const size_t eq = c.s.find('=', c.at), cl = c.s.find(close, c.at);
+   if (eq == std::string_view::npos || (cl != std::string_view::npos && cl < eq)) return false;
+   c.at = eq + 1;
+   return body(c, close, code == '(', size, align, fields);
+  }
+  default: return false;
+ }
+}
+static inline bool structFields(std::string_view type, std::vector<Field> &fields, size_t &size) {
+ Cursor c{type}; size_t align = 1;
+ fields.clear();
+ if (c.peek() != '{') return false;
+ return parse(c, size, align, &fields) && c.at == type.size();
+}
+static inline const Field *findField(const std::vector<Field> &fields, std::string_view name, char kind) {
+ for (const Field &f : fields) if (f.name == name && (!kind || f.kind == kind)) return &f;
+ return nullptr;
+}
+struct RenderPassLayout {
+ bool ok = false;
+ Class descriptor = nil, array = nil, attachment[3] = {};
+ ptrdiff_t attachmentsAt = 0;
+ ptrdiff_t slotAt[10] = {};
+ ptrdiff_t textureAt[3] = {};
+};
+static bool privateFieldAt(Class cls, const char *name, char kind, ptrdiff_t &at) {
+ Ivar ivar = class_getInstanceVariable(cls, "_private");
+ const char *type = ivar ? ivar_getTypeEncoding(ivar) : nullptr;
+ size_t size = 0;
+ std::vector<Field> fields;
+ if (!type || !structFields(type, fields, size) || size_t(ivar_getOffset(ivar)) + size > class_getInstanceSize(cls))
+  return false;
+ const Field *f = findField(fields, name, kind);
+ if (!f) return false;
+ at = ivar_getOffset(ivar) + ptrdiff_t(f->offset);
+ return true;
+}
+static RenderPassLayout probeRenderPassLayout() {
+ RenderPassLayout l{};
+ @autoreleasepool {
+  MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+  if (!d) return l;
+  id kinds[3] = {d.colorAttachments[0], d.depthAttachment, d.stencilAttachment};
+  if (!kinds[0] || !kinds[1] || !kinds[2]) return l;
+  l.descriptor = object_getClass(d);
+  if (!privateFieldAt(l.descriptor, "attachments", '@', l.attachmentsAt)) return l;
+  void *arr = nullptr;
+  memcpy(&arr, reinterpret_cast<const uint8_t *>((__bridge const void *)d) + l.attachmentsAt, sizeof arr);
+  if (!arr) return l;
+  l.array = object_getClass((__bridge id)arr);
+  Ivar ivColors = class_getInstanceVariable(l.array, "_color_descriptors");
+  Ivar ivDepth = class_getInstanceVariable(l.array, "_depth_descriptor");
+  Ivar ivStencil = class_getInstanceVariable(l.array, "_stencil_descriptor");
+  if (!ivColors || !ivDepth || !ivStencil) return l;
+  const ptrdiff_t cBase = ivar_getOffset(ivColors);
+  for (size_t i = 0; i < 8; ++i) l.slotAt[i] = cBase + ptrdiff_t(i * sizeof(void *));
+  l.slotAt[8] = ivar_getOffset(ivDepth);
+  l.slotAt[9] = ivar_getOffset(ivStencil);
+  for (size_t k = 0; k < 3; ++k) {
+   void *slot = nullptr;
+   memcpy(&slot, static_cast<const uint8_t *>(arr) + l.slotAt[k ? 7 + k : 0], sizeof slot);
+   if (slot != (__bridge void *)kinds[k]) return l;
+   l.attachment[k] = object_getClass(kinds[k]);
+   if (!privateFieldAt(l.attachment[k], "texture", '@', l.textureAt[k])) return l;
+  }
+  l.ok = true;
+ }
+ return l;
+}
+static const RenderPassLayout &renderPassLayout() {
+ static const RenderPassLayout l = probeRenderPassLayout();
+ return l;
+}
+} // namespace m47_objc
+
+// M4.7 Switch S3: EncodeBatch with inline bump data allocation (0 std::vector mallocs for setBytes /
+// renderPassDescriptor), trivially-destructible closure dispatch, and per-batch deduplicated owner pinning.
 class EncodeBatch {
  struct Chunk {std::unique_ptr<uint8_t[]> bytes;size_t capacity=0,used=0;};
  struct Header {void (*run)(void *closure);size_t size;};
@@ -2471,13 +2863,9 @@ class EncodeBatch {
  static constexpr size_t rounded(size_t n) {return (n+kAlign-1)&~(kAlign-1);}
  std::vector<Chunk> chunks;
  size_t at=0;
-public:
- uint64_t serial=0,enqueuedUs=0,enqueuedNs=0;
- size_t count=0;
- template<class F> void add(F &&work) {
-  using Closure=std::decay_t<F>;
-  static_assert(alignof(Closure)<=kAlign,"an encoder call's closure is aligned beyond its batch's slots");
-  const size_t need=rounded(sizeof(Header))+rounded(sizeof(Closure));
+ __unsafe_unretained id lastPinned=nil;
+ std::vector<__strong id> pinned;
+ uint8_t *allocRaw(size_t need) {
   while(at<chunks.size() && chunks[at].used+need>chunks[at].capacity)at++;
   if(at==chunks.size()) {
    static_assert(kAlign<=__STDCPP_DEFAULT_NEW_ALIGNMENT__,"operator new aligns a chunk for its slots");
@@ -2485,37 +2873,69 @@ public:
    chunks.push_back(std::move(chunk));
   }
   Chunk &chunk=chunks[at];
-  uint8_t *slot=chunk.bytes.get()+chunk.used;chunk.used+=need;count++;
-  new(slot) Header{[](void *closure){Closure &call=*static_cast<Closure *>(closure);call();call.~Closure();},need};
+  uint8_t *slot=chunk.bytes.get()+chunk.used;chunk.used+=need;
+  return slot;
+ }
+public:
+ uint64_t serial=0,enqueuedUs=0,enqueuedNs=0;
+ size_t count=0;
+ inline void pin(__unsafe_unretained id obj) {
+  if(obj && obj!=lastPinned) {
+   lastPinned=obj;
+   pinned.push_back(obj);
+  }
+ }
+ void *allocData(const void *src,size_t len) {
+  if(!src || !len)return nullptr;
+  const size_t need=rounded(sizeof(Header))+rounded(len);
+  uint8_t *slot=allocRaw(need);
+  new(slot) Header{nullptr,need};
+  uint8_t *dst=slot+rounded(sizeof(Header));
+  memcpy(dst,src,len);
+  return dst;
+ }
+ template<class F> void add(F &&work) {
+  using Closure=std::decay_t<F>;
+  static_assert(alignof(Closure)<=kAlign,"an encoder call's closure is aligned beyond its batch's slots");
+  const size_t need=rounded(sizeof(Header))+rounded(sizeof(Closure));
+  uint8_t *slot=allocRaw(need);
+  count++;
+  if constexpr (std::is_trivially_destructible_v<Closure>) {
+   new(slot) Header{[](void *closure){(*static_cast<Closure *>(closure))();},need};
+  } else {
+   new(slot) Header{[](void *closure){Closure &call=*static_cast<Closure *>(closure);call();call.~Closure();},need};
+  }
   new(slot+rounded(sizeof(Header))) Closure(std::forward<F>(work));
  }
- // Each call in the order added, each destroyed once it ran; the batch is empty after.
+ // Each call in the order added, each destroyed once it ran; pinned owners released once at batch end.
  void run() {
   for(Chunk &chunk:chunks) {
    for(size_t offset=0;offset<chunk.used;) {
     const Header &header=*reinterpret_cast<const Header *>(chunk.bytes.get()+offset);
-    header.run(chunk.bytes.get()+offset+rounded(sizeof(Header)));
+    if(header.run)header.run(chunk.bytes.get()+offset+rounded(sizeof(Header)));
     offset+=header.size;
    }
    chunk.used=0;
   }
   at=0;count=0;
+  lastPinned=nil;
+  if(!pinned.empty())pinned.clear();
  }
 };
+
 struct EncodeThread {
- std::mutex lock;
- std::condition_variable work,idle;
- std::deque<EncodeBatch *> batches;
+ m47_sync::HandoffQueue<EncodeBatch *> queue;
+ m47_sync::OwnedWord drainWord;
+ m47_sync::ChangeWord drainChange;
+ os_unfair_lock spareLock = OS_UNFAIR_LOCK_INIT;
  std::vector<EncodeBatch *> spare;
- uint64_t queued=0,done=0;
+ std::atomic<uint64_t> queued{0}, done{0};
 };
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
-// The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
-// policy and priority, as the work would on the render thread itself. Created at user-interactive QoS, it is a timeshare thread whose
-// priority decayed under its own load (47 to 37 in untagged-102cb4a069) and then waited runnable behind other P-core work: 53 of 78
-// samples during encoding calls of 30 ms or more were on a run queue. The first CoreAnimation thread that makes a command buffer is the
-// reference; a timeshare reference leaves the encoding thread as it is.
+// M4.7 Switch S1: Adopt CoreAnimation's real-time Mach THREAD_TIME_CONSTRAINT_POLICY first
+// (pthread_getschedparam reports SCHED_OTHER for Mach RT threads and previously no-op'd!),
+// falling back to POSIX schedparam for non-RT fixed-priority threads.
 static std::atomic<pthread_t> gEncodeReference{nullptr};
 static void encodeAdoptReference() {
  static bool adopted=false;
@@ -2523,6 +2943,18 @@ static void encodeAdoptReference() {
  const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
  if(!reference)return;
  adopted=true;
+ const thread_t refMach=pthread_mach_thread_np(reference);
+ if(refMach!=MACH_PORT_NULL) {
+  thread_time_constraint_policy_data_t tc{};
+  mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  boolean_t getDefault=FALSE;
+  if(thread_policy_get(refMach,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,&count,&getDefault)==KERN_SUCCESS &&
+     !getDefault && tc.period>0 && tc.computation>0) {
+   if(thread_policy_set(mach_thread_self(),THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,
+                        THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS)
+    return;
+  }
+ }
  int policy=SCHED_OTHER;sched_param param{};
  if(pthread_getschedparam(reference,&policy,&param) || policy==SCHED_OTHER)return;
  (void)pthread_setschedparam(pthread_self(),policy,&param);
@@ -2535,12 +2967,13 @@ static EncodeThread &encodeThread() {
   pthread_create(&id,&attr,[](void *arg)->void * {
    EncodeThread &t=*(EncodeThread *)arg;tOnEncodeThread=true;
    pthread_setname_np("native-metal-encode");traceThread(2);
-   std::unique_lock<std::mutex> lock(t.lock);
+   const uint32_t selfPort=m47_sync::OwnedWord::currentOwner();
    for(;;) {
-    t.work.wait(lock,[&]{return !t.batches.empty();});
-    EncodeBatch *batch=t.batches.front();t.batches.pop_front();
-    const uint32_t depth=(uint32_t)t.batches.size(),tasks=(uint32_t)batch->count;
-    lock.unlock();tEncodeBatchId=batch->serial;
+    EncodeBatch *batch=t.queue.front();
+    t.queue.pop();
+    t.drainWord.setOwner(selfPort);
+    const uint32_t depth=(uint32_t)t.queue.size(),tasks=(uint32_t)batch->count;
+    tEncodeBatchId=batch->serial;
     encodeAdoptReference();
     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
     const bool prof=cpuProfOn();
@@ -2561,8 +2994,15 @@ static EncodeThread &encodeThread() {
      gEncProf.curBatchCpuStartNs=0;
      gEncProf.batches+=1;
     }
-    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
-    lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();
+    const uint64_t finishedSerial=batch->serial;
+    batchStage(finishedSerial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
+    os_unfair_lock_lock(&t.spareLock);
+    t.spare.push_back(batch);
+    os_unfair_lock_unlock(&t.spareLock);
+    t.done.store(finishedSerial,std::memory_order_release);
+    if(!t.queue.peek()) t.drainWord.clear();
+    else t.drainWord.wakeWaiters();
+    t.drainChange.changed();
    }
    return nullptr;
   },t);
@@ -2572,20 +3012,29 @@ static EncodeThread &encodeThread() {
  return *thread;
 }
 static bool onEncodeQueue() {return tOnEncodeThread;}
+static inline EncodeBatch *ensureBatch() {
+ if(!tBatch) {
+  EncodeThread &t=encodeThread();
+  os_unfair_lock_lock(&t.spareLock);
+  if(!t.spare.empty()){tBatch=t.spare.back();t.spare.pop_back();}
+  os_unfair_lock_unlock(&t.spareLock);
+  if(!tBatch)tBatch=new EncodeBatch;
+ }
+ return tBatch;
+}
 static void encodeFlush() {
  if(!tBatch || !tBatch->count)return;
  const bool prof=cpuProfOn();
  const uint64_t t0=prof?cpuProfNowNs():0;
  EncodeThread &t=encodeThread();
- uint64_t serial,queuedUs;uint32_t tasks,depth;
- {std::lock_guard<std::mutex> lock(t.lock);
-  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
-  tBatch->enqueuedNs=prof?cpuProfNowNs():0;
-  tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
-  t.batches.push_back(tBatch);tBatch=nullptr;
- }
+ EncodeBatch *batch=tBatch;tBatch=nullptr;
+ const uint64_t serial=t.queued.fetch_add(1,std::memory_order_acq_rel)+1;
+ const uint64_t queuedUs=nowUs();
+ batch->serial=serial;batch->enqueuedUs=queuedUs;
+ batch->enqueuedNs=prof?cpuProfNowNs():0;
+ const uint32_t tasks=(uint32_t)batch->count,depth=(uint32_t)t.queue.size();
+ t.queue.push(std::move(batch));
  batchStage(serial,1,queuedUs,tasks,depth);
- t.work.notify_one();
  if(prof) {
   tCpuProfFlushNs+=(cpuProfNowNs()-t0);
   tCpuProfFlushCalls+=1;
@@ -2594,21 +3043,20 @@ static void encodeFlush() {
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
 template<class F> static void encodeLaterRaw(F &&work) {
  if(!gEncodeThread || onEncodeQueue()){work();return;}
- if(!tBatch) {
-  EncodeThread &t=encodeThread();
-  {std::lock_guard<std::mutex> lock(t.lock);if(!t.spare.empty()){tBatch=t.spare.back();t.spare.pop_back();}}
-  if(!tBatch)tBatch=new EncodeBatch;
- }
- tBatch->add(std::forward<F>(work));
- if(tBatch->count>=64)encodeFlush();
+ EncodeBatch *b=ensureBatch();
+ b->add(std::forward<F>(work));
+ if(b->count>=128)encodeFlush();
 }
 static void encodeDrain() {
  if(!gEncodeThread || onEncodeQueue())return;
  encodeFlush();
  EncodeThread &t=encodeThread();
- std::unique_lock<std::mutex> lock(t.lock);
- const uint64_t target=t.queued;
- t.idle.wait(lock,[&]{return t.done>=target;});
+ const uint64_t target=t.queued.load(std::memory_order_acquire);
+ auto isDone=[&]{return t.done.load(std::memory_order_acquire)>=target;};
+ while(!isDone()) {
+  if(!t.drainWord.waitOnce(isDone))
+   t.drainChange.waitOnce([&]{return isDone() || t.drainWord.hasOwner();});
+ }
 }
 template<class F> struct TracedEncodeCall {
  std::optional<F> work;const char *label;uint32_t line;uint64_t id,command,parent,queued;
@@ -2631,6 +3079,23 @@ template<class F> static void encodeLater(F &&work,const char *label,uint32_t li
                 ++gDetailSequence,command,0,nowUs()});
 }
 #define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+template<class F> static inline void encodeLaterPinned(__unsafe_unretained id owner,F &&work,const char *label,uint32_t line,uint64_t command) {
+ if(!gEncodeThread || onEncodeQueue()){work();return;}
+ if(__builtin_expect(diagOn(),0)) {
+  __strong id strongOwner=owner;
+  using Closure=std::decay_t<F>;
+  Closure fn(std::forward<F>(work));
+  encodeLater([strongOwner,fn=std::move(fn)]() mutable {(void)strongOwner;fn();},label,line,command);
+  return;
+ }
+ EncodeBatch *b=ensureBatch();
+ b->pin(owner);
+ b->add(std::forward<F>(work));
+ if(b->count>=128)encodeFlush();
+}
+static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const char *what) {
+ if(__builtin_expect(!ok,0))[enc check:false what:what];
+}
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
 static std::mutex gRuntimeHandleLock;
 static void waitForResource(id resource) {
@@ -2662,6 +3127,7 @@ static std::mutex gPassFormatLock;
 static struct {uint64_t key,n;} gPassFormatRows[32];
 static unsigned gPassFormatCount;
 static void noteFormats(uint64_t key) {
+ if(!diagOn())return;
  const bool prof=cpuProfOn();
  const uint64_t t0=prof?cpuProfNowNs():0;
  {std::lock_guard<std::mutex> lock(gPassFormatLock);
@@ -2697,13 +3163,17 @@ static uint64_t encodeCommandOf(id object) {
  if([object isKindOfClass:[NBEncoder class]])return ((NBEncoder *)object).commandBuffer->traceNumber;
  return 0;
 }
-@implementation NBEncoder {
- std::unique_ptr<DrawStateNote> _drawNote;
+static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+ DetailSpan timing(16,(uintptr_t)e->_handle);
+ if(e->_handle){nmb_encoder_discard(e->_handle);e->_handle=nullptr;}
+ if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
+ if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
 }
-- (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
+@implementation NBEncoder
+- (void)dealloc {nbEncoderCleanup(self);}
 // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
 - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
- if(!_drawNote)_drawNote.reset(new DrawStateNote);
+ if(!_drawNote)_drawNote=new DrawStateNote;
  if(key!=UINT32_MAX) {
   auto &slot=_drawNote->bound[kind<<16|key];
   if(slot.first==(uintptr_t)object && slot.second==value){gDSRebinds++;return;}
@@ -2712,7 +3182,7 @@ static uint64_t encodeCommandOf(id object) {
  _drawNote->changed|=kind;
 }
 - (void)noteDraw {
- if(!_drawNote)_drawNote.reset(new DrawStateNote);
+ if(!_drawNote)_drawNote=new DrawStateNote;
  gDSMasks[_drawNote->changed&1023]++;_drawNote->changed=0;
  if(++gDSDraws%2000==0)writeDrawStats();
 }
@@ -2784,25 +3254,27 @@ static uint64_t encodeCommandOf(id object) {
  [self barrierAfter:after before:before];
 }
 - (void)endEncoding {
+ MetalTimeScope mtlScope;
  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
  if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
   dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u run: draws %@..%lu | %@ | depth %@",_commandBuffer.dumpPasses,run[2],
                            (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
- ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
-        if(!handle){[self->_commandBuffer refuse:@"endEncoding twice"];return;}
-        if(![self check:nmb_encoder_end(handle) what:"endEncoding"])return;
-        if(!self->_resolveCopies.empty()) {
-         NmbEncoder *blit=nmb_blit_encoder_new(self->_commandBuffer.handle);
-         if(!blit){[self check:false what:"single-sample resolve"];return;}
-         for(const auto &c:self->_resolveCopies)
-          [self check:nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
-            c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()) what:"single-sample resolve"];
-         [self check:nmb_encoder_end(blit) what:"single-sample resolve end"];
-         self->_resolveCopies.clear();
-        });
- if(cpuProfOn() && tBatch && tBatch->count) tCpuProfEndEncFlushes+=1;
- encodeFlush();
+ __unsafe_unretained NBEncoder *enc=self;
+ encodeLaterPinned(enc,[enc]{
+  NmbEncoder *handle=enc->_handle;enc->_handle=nullptr;
+  if(!handle){[enc->_commandBuffer refuse:@"endEncoding twice"];return;}
+  if(__builtin_expect(!nmb_encoder_end(handle),0)){[enc check:false what:"endEncoding"];return;}
+  if(__builtin_expect(enc->_resolveCopies && !enc->_resolveCopies->empty(),0)) {
+   NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
+   if(!blit){[enc check:false what:"single-sample resolve"];return;}
+   for(const auto &c:*enc->_resolveCopies)
+    encCheck(enc,nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+      c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()),"single-sample resolve");
+   encCheck(enc,nmb_encoder_end(blit),"single-sample resolve end");
+   delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
+  }
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
@@ -2859,13 +3331,20 @@ static uint64_t encodeCommandOf(id object) {
 }
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+ MetalTimeScope mtlScope;
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
  if(buffer)[_commandBuffer own:buffer];
  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
- ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ NmbBuffer *bHandle=buffer?((NBBuffer *)buffer).handle:nullptr;
+ const uint32_t idx=(uint32_t)index;
+ encodeLaterPinned(enc,[enc,stage,bHandle,offset,idx]{
+  encCheck(enc,nmb_encoder_set_buffer(enc->_handle,stage,bHandle,offset,idx),"setBuffer");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+ MetalTimeScope mtlScope;
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
  if(gDrawStats)[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
  static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
@@ -2879,22 +3358,45 @@ static uint64_t encodeCommandOf(id object) {
                         [NSString stringWithFormat:@"kernel %u texture %lu",_commandBuffer.dumpKernels,(unsigned long)index]);
   if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
  }
+ NmbTexture *tHandle=nullptr;
+ bool sendSeed=false;
+ uint32_t newSeed=0;
  if(texture){
+  NBTexture *nt=(NBTexture *)texture;
+  tHandle=nt.handle;
   [_commandBuffer own:texture];
   if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
-   [_commandBuffer noteSurfaceWrite:(NBTexture *)texture];
+   [_commandBuffer noteSurfaceWrite:nt];
+  if(IOSurfaceRef surf=nt.surface) {
+   [_commandBuffer.surfaces addObject:texture];
+   const uint32_t seed=IOSurfaceGetSeed(surf);
+   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
+    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
+    sendSeed=true;newSeed=seed;
+   }
+  }
+  if(gWatchSources)[_commandBuffer watchTexture:nt];
  }
- [self dumpBind:texture index:index stage:stage+4];
- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
- if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
- ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ if(dumpMaybe(_commandBuffer))[self dumpBind:texture index:index stage:stage+4];
+ __unsafe_unretained NBEncoder *enc=self;
+ const uint32_t idx=(uint32_t)index;
+ encodeLaterPinned(enc,[enc,stage,tHandle,idx,sendSeed,newSeed]{
+  if(__builtin_expect(sendSeed,0))nmb_texture_set_surface_seed(tHandle,newSeed);
+  encCheck(enc,nmb_encoder_set_texture(enc->_handle,stage,tHandle,idx),"setTexture");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+ MetalTimeScope mtlScope;
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
  if(sampler)[_commandBuffer own:sampler];
- [self dumpBind:sampler index:index stage:stage+8];
+ if(dumpMaybe(_commandBuffer))[self dumpBind:sampler index:index stage:stage+8];
  if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
- ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ NmbSampler *sHandle=sampler?((NBSampler *)sampler).handle:nullptr;
+ const uint32_t idx=(uint32_t)index;
+ encodeLaterPinned(enc,[enc,stage,sHandle,idx]{
+  encCheck(enc,nmb_encoder_set_sampler(enc->_handle,stage,sHandle,idx),"setSamplerState");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
@@ -2903,11 +3405,24 @@ static uint64_t encodeCommandOf(id object) {
  [self sampler:(id<MTLSamplerState>)clamped index:index stage:stage];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+ MetalTimeScope mtlScope;
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
- if(!gEncodeThread){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
- const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+ if(__builtin_expect(!diagOn(),1)) {
+  EncodeBatch *b=ensureBatch();
+  b->pin(self);
+  const void *copied=b->allocData(bytes,length);
+  __unsafe_unretained NBEncoder *enc=self;
+  b->add([enc,stage,copied,length,idx]{
+   encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
+  });
+  if(b->count>=128)encodeFlush();
+  return;
+ }
+ const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));
+ ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,idx) what:"setBytes"]);
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
@@ -2918,10 +3433,17 @@ static uint64_t encodeCommandOf(id object) {
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
- id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+ MetalTimeScope mtlScope;
+ if(__builtin_expect(_dumpBound!=nil,0)) {
+  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
+ }
  if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
- if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
- ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ const uint32_t idx=(uint32_t)index;
+ encodeLaterPinned(enc,[enc,stage,offset,idx]{
+  encCheck(enc,nmb_encoder_set_buffer_offset(enc->_handle,stage,offset,idx),"setBufferOffset");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 @end
 
@@ -3029,15 +3551,20 @@ static inline bool feDedupEnabled() {
  if(dumpAtPassEnd() && dumpMaybe(self.commandBuffer))dumpPassSnapshot(self.commandBuffer,self.dumpEntries);
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+ MetalTimeScope mtlScope;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(dumpRange().first)self.dumpPipeline=state;
  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
  const void *ptr=(__bridge const void *)state;
  if(feDedupEnabled() && _hasPipeline && _lastPipeline==ptr)return;
- noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+ if(__builtin_expect(diagOn(),0))noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  _hasPipeline=true;_lastPipeline=ptr;
  [self.commandBuffer own:state];
- ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ NmbRenderPipeline *pHandle=((NBRenderPipeline *)state).handle;
+ encodeLaterPinned(enc,[enc,pHandle]{
+  encCheck(enc,nmb_render_set_pipeline(enc->_handle,pHandle),"setRenderPipelineState");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
@@ -3080,9 +3607,14 @@ static inline bool feDedupEnabled() {
  if(feDedupEnabled() && _hasDepthStencil && _lastDepthStencil==ptr)return;
  _hasDepthStencil=true;_lastDepthStencil=ptr;
  if(state)[self.commandBuffer own:state];
- ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ NmbDepthStencil *dHandle=state?((NBDepthStencil *)state).handle:nullptr;
+ encodeLaterPinned(enc,[enc,dHandle]{
+  encCheck(enc,nmb_render_set_depth_stencil(enc->_handle,dHandle),"setDepthStencilState");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setViewport:(MTLViewport)v {
+ MetalTimeScope mtlScope;
  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
@@ -3090,7 +3622,10 @@ static inline bool feDedupEnabled() {
  if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
  if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
  memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
- ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,values]{
+  encCheck(enc,nmb_render_set_viewport(enc->_handle,values.data()),"setViewport");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
@@ -3116,6 +3651,7 @@ static inline bool feDedupEnabled() {
  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
 }
 - (void)setScissorRect:(MTLScissorRect)r {
+ MetalTimeScope mtlScope;
  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
@@ -3123,15 +3659,22 @@ static inline bool feDedupEnabled() {
  if(feDedupEnabled() && _hasScissor1 && memcmp(_lastScissor1,values.data(),sizeof _lastScissor1)==0)return;
  [self noteScissor:&r count:1];
  memcpy(_lastScissor1,values.data(),sizeof _lastScissor1);_hasScissor1=true;
- ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,values]{
+  encCheck(enc,nmb_render_set_scissor(enc->_handle,values.data()),"setScissorRect");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 // The runtime takes cull mode, winding and fill mode together; native ivars start zeroed matching Metal defaults.
 - (void)raster {
+ MetalTimeScope mtlScope;
  const uint64_t cull=_cullMode,winding=_frontFacingWinding,fill=_triangleFillMode;
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
                                                  cull,winding,fill]);
  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
- ENCODE([self check:nmb_render_set_raster(self.handle,cull,winding,fill) what:"raster state"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ encodeLaterPinned(enc,[enc,cull,winding,fill]{
+  encCheck(enc,nmb_render_set_raster(enc->_handle,cull,winding,fill),"raster state");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setCullMode:(MTLCullMode)m {
  const uint64_t v=(uint64_t)m;
@@ -3215,11 +3758,16 @@ static inline bool feDedupEnabled() {
  return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+ MetalTimeScope mtlScope;
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
                  (unsigned long)i,(unsigned long)b]];
- ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
+ __unsafe_unretained NBEncoder *enc=self;
+ const uint32_t su=(uint32_t)s,nu=(uint32_t)n,iu=(uint32_t)i,bu=(uint32_t)b;
+ encodeLaterPinned(enc,[enc,t,su,nu,iu,bu]{
+  encCheck(enc,nmb_render_draw(enc->_handle,t,su,nu,iu,bu),"drawPrimitives");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
@@ -3229,21 +3777,30 @@ static inline bool feDedupEnabled() {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+ MetalTimeScope mtlScope;
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer own:b];
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1)) {
-  const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
-  NSMutableString *first=[NSMutableString string];
-  for(NSUInteger j=0;indices && j<4 && o+(j+1)*size<=b.length;j++) {
-   uint32_t index=0;memcpy(&index,indices+o+j*size,size);[first appendFormat:@" %u",index];
-  }
-  [self dumpDraw:[NSString stringWithFormat:@"indexed prim %lu count %lu type %lu offset %lu of %lu (first%@) instances %lu baseVertex %ld base %lu",
-                  (unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)b.length,first.length?first:@" unseen",
-                  (unsigned long)i,(long)v,(unsigned long)bi]];
- } else [self dumpDraw:@"indexed"];
- ENCODE([self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"]);
+ if(dumpMaybe(self.commandBuffer)) {
+  if(dumpShown(self.dumpDraws+1)) {
+   const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
+   NSMutableString *first=[NSMutableString string];
+   for(NSUInteger j=0;indices && j<4 && o+(j+1)*size<=b.length;j++) {
+    uint32_t index=0;memcpy(&index,indices+o+j*size,size);[first appendFormat:@" %u",index];
+   }
+   [self dumpDraw:[NSString stringWithFormat:@"indexed prim %lu count %lu type %lu offset %lu of %lu (first%@) instances %lu baseVertex %ld base %lu",
+                   (unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)b.length,first.length?first:@" unseen",
+                   (unsigned long)i,(long)v,(unsigned long)bi]];
+  } else [self dumpDraw:@"indexed"];
+ }
+ __unsafe_unretained NBEncoder *enc=self;
+ NmbBuffer *bHandle=((NBBuffer *)b).handle;
+ const uint32_t nu=(uint32_t)n,iu=(uint32_t)i,biu=(uint32_t)bi;
+ const int32_t vi=(int32_t)v;
+ encodeLaterPinned(enc,[enc,t,nu,k,bHandle,o,iu,vi,biu]{
+  encCheck(enc,nmb_render_draw_indexed(enc->_handle,t,nu,k,bHandle,o,iu,vi,biu),"drawIndexedPrimitives");
+ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i {
@@ -3641,8 +4198,90 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
 }
 
 // Retain the surface's colour-space description and serialized-property hash with each sample.
+// M4.7 Switch S4: POD-clean NBRenderEncoder object pool (dlsym objc_constructInstance/objc_destructInstance,
+// thread-local 1-slot fast cache + 256-slot shared pool, void* ABI to bypass ARC retain/super-dealloc).
+namespace m47_pool {
+using ConstructFn = void *(*)(Class, void *);
+using DestructFn = void *(*)(void *);
+static ConstructFn gConstruct = nullptr;
+static DestructFn gDestruct = nullptr;
+static Class gEncClass = nil;
+static size_t gEncSize = 0;
+static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
+static void *gFree[256] = {};
+static uint32_t gFreeCount = 0;
+static std::atomic<uint64_t> gMade{0}, gHits{0};
+struct TlsSlot {
+ void *block = nullptr;
+ ~TlsSlot() {
+  if (!block) return;
+  os_unfair_lock_lock(&gLock);
+  if (gFreeCount < 256) gFree[gFreeCount++] = block;
+  else free(block);
+  os_unfair_lock_unlock(&gLock);
+  block = nullptr;
+ }
+};
+static thread_local TlsSlot tSlot;
+static void *pooledAlloc(void *self, SEL, void *) {
+ Class cls = (__bridge Class)self;
+ if (__builtin_expect(cls != gEncClass, 0)) {
+  void *raw = calloc(1, class_getInstanceSize(cls));
+  return raw ? gConstruct(cls, raw) : nullptr;
+ }
+ void *block = tSlot.block;
+ if (block) {
+  tSlot.block = nullptr;
+  gHits.fetch_add(1, std::memory_order_relaxed);
+  memset(block, 0, gEncSize);
+  return gConstruct(cls, block);
+ }
+ os_unfair_lock_lock(&gLock);
+ if (gFreeCount > 0) block = gFree[--gFreeCount];
+ os_unfair_lock_unlock(&gLock);
+ if (block) {
+  gHits.fetch_add(1, std::memory_order_relaxed);
+  memset(block, 0, gEncSize);
+ } else {
+  block = calloc(1, gEncSize);
+  if (!block) return nullptr;
+  gMade.fetch_add(1, std::memory_order_relaxed);
+ }
+ return gConstruct(cls, block);
+}
+static void pooledDealloc(void *self, SEL) {
+ __unsafe_unretained NBEncoder *e = (__bridge NBEncoder *)self;
+ nbEncoderCleanup(e);
+ Class cls = object_getClass((__bridge id)self);
+ gDestruct(self);
+ if (__builtin_expect(cls != gEncClass, 0)) { free(self); return; }
+ if (!tSlot.block) { tSlot.block = self; return; }
+ os_unfair_lock_lock(&gLock);
+ if (gFreeCount < 256) { gFree[gFreeCount++] = self; os_unfair_lock_unlock(&gLock); return; }
+ os_unfair_lock_unlock(&gLock);
+ free(self);
+}
+static void initOnce() {
+ static std::once_flag once;
+ std::call_once(once, [] {
+  auto cFn = reinterpret_cast<ConstructFn>(dlsym(RTLD_DEFAULT, "objc_constructInstance"));
+  auto dFn = reinterpret_cast<DestructFn>(dlsym(RTLD_DEFAULT, "objc_destructInstance"));
+  Class cls = [NBRenderEncoder class];
+  if (!cFn || !dFn || !cls) return;
+  gConstruct = cFn;
+  gDestruct = dFn;
+  gEncClass = cls;
+  gEncSize = class_getInstanceSize(cls);
+  class_addMethod(cls, sel_registerName("dealloc"), reinterpret_cast<IMP>(pooledDealloc), "v@:");
+  class_addMethod(object_getClass((id)cls), sel_registerName("allocWithZone:"),
+                  reinterpret_cast<IMP>(pooledAlloc), "@@:^{_NSZone=}");
+ });
+}
+} // namespace m47_pool
+
 @implementation NBCommandBuffer {
  std::vector<IOSurfaceRef> _countedSurfaces;
+ m47_sync::OwnMemo _ownMemo;
  CpuProfFront _cpuProf;
 }
 - (void)setLabel:(NSString *)label {
@@ -3675,6 +4314,7 @@ static char kUserDictionaryKey;
   _cpuProf.active=true;
   _cpuProf.callerStartNs=cpuProfNowNs();
   _cpuProf.callerCpuStartNs=cpuProfThreadCpuNs();
+  _cpuProf.metalStartNs=tCpuProfMetalNs;
   _cpuProf.noteFmtStartNs=tCpuProfNoteFmtNs;
   _cpuProf.flushStartNs=tCpuProfFlushNs;
   _cpuProf.flushCallsStart=tCpuProfFlushCalls;
@@ -3686,6 +4326,13 @@ static char kUserDictionaryKey;
 - (void)own:(id)resource {
  const bool prof=_cpuProf.active;
  const uint64_t t0=prof?cpuProfNowNs():0;
+ if(__builtin_expect(_ownMemo.hitOrInsert((__bridge const void *)resource),1)) {
+  if(prof) {
+   _cpuProf.objcOwnNs+=(cpuProfNowNs()-t0);
+   _cpuProf.objcOwnCalls+=1;
+  }
+  return;
+ }
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
  if(_resourceOwners.count!=before) {
@@ -3707,6 +4354,7 @@ static char kUserDictionaryKey;
 }
 // The resources go: the command buffer completed, was refused, or was released without a commit.
 - (void)disown {
+ _ownMemo.clear();
  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
  [_resourceOwners removeAllObjects];
  std::vector<IOSurfaceRef> releaseSurfaces;
@@ -3801,6 +4449,7 @@ static char kUserDictionaryKey;
  return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+ MetalTimeScope mtlScope;
  NmbRenderPassDescriptor pass={};
  std::vector<SingleSampleCopy> resolveCopies;
  _dumpPasses++;
@@ -3894,14 +4543,81 @@ static char kUserDictionaryKey;
   }
   return true;
  };
- for(unsigned i=0;i<8;i++) {
-  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
-  if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
-  pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
+ // M4.7 Switch S5: Direct ivar read of MTLRenderPassDescriptorInternal skips nil attachment slots
+ // without lazily allocating up to 9 MTLRenderPass*AttachmentDescriptorInternal ObjC objects per pass.
+ id<MTLTexture> t0=nil;
+ uint64_t color0Load=0;
+ const m47_objc::RenderPassLayout &rl=m47_objc::renderPassLayout();
+ bool usedFastLayout=false;
+ if(rl.ok && d && object_getClass(d)==rl.descriptor) {
+  void *arr=nullptr;
+  memcpy(&arr,reinterpret_cast<const uint8_t *>((__bridge const void *)d)+rl.attachmentsAt,sizeof arr);
+  if(arr && object_getClass((__bridge id)arr)==rl.array) {
+   usedFastLayout=true;
+   for(unsigned i=0;i<8;i++) {
+    void *obj=nullptr;
+    memcpy(&obj,static_cast<const uint8_t *>(arr)+rl.slotAt[i],sizeof obj);
+    if(!obj)continue;
+    if(object_getClass((__bridge id)obj)==rl.attachment[0]) {
+     void *tex=nullptr;
+     memcpy(&tex,static_cast<const uint8_t *>(obj)+rl.textureAt[0],sizeof tex);
+     if(!tex)continue;
+    }
+    MTLRenderPassColorAttachmentDescriptor *c=(__bridge MTLRenderPassColorAttachmentDescriptor *)obj;
+    if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
+    if(pass.colors[i].texture) {
+     const MTLClearColor cc=c.clearColor;
+     pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
+     if(i==0){t0=c.texture;color0Load=pass.colors[0].load;}
+    }
+   }
+   void *dObj=nullptr,*sObj=nullptr;
+   memcpy(&dObj,static_cast<const uint8_t *>(arr)+rl.slotAt[8],sizeof dObj);
+   if(dObj) {
+    bool skip=false;
+    if(object_getClass((__bridge id)dObj)==rl.attachment[1]) {
+     void *tex=nullptr;
+     memcpy(&tex,static_cast<const uint8_t *>(dObj)+rl.textureAt[1],sizeof tex);
+     if(!tex)skip=true;
+    }
+    if(!skip) {
+     MTLRenderPassDepthAttachmentDescriptor *da=(__bridge MTLRenderPassDepthAttachmentDescriptor *)dObj;
+     if(!attachment(da,pass.depth)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+     if(pass.depth.texture){pass.depth.clear[0]=da.clearDepth;pass.depth.resolve_filter=da.depthResolveFilter;}
+    }
+   }
+   memcpy(&sObj,static_cast<const uint8_t *>(arr)+rl.slotAt[9],sizeof sObj);
+   if(sObj) {
+    bool skip=false;
+    if(object_getClass((__bridge id)sObj)==rl.attachment[2]) {
+     void *tex=nullptr;
+     memcpy(&tex,static_cast<const uint8_t *>(sObj)+rl.textureAt[2],sizeof tex);
+     if(!tex)skip=true;
+    }
+    if(!skip) {
+     MTLRenderPassStencilAttachmentDescriptor *sa=(__bridge MTLRenderPassStencilAttachmentDescriptor *)sObj;
+     if(!attachment(sa,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+     if(pass.stencil.texture){pass.stencil.clear[0]=sa.clearStencil;pass.stencil.resolve_filter=sa.stencilResolveFilter;}
+    }
+   }
+  }
  }
- if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
- pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
- pass.depth.resolve_filter=d.depthAttachment.depthResolveFilter;pass.stencil.resolve_filter=d.stencilAttachment.stencilResolveFilter;
+ if(!usedFastLayout) {
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+   if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
+   if(pass.colors[i].texture) {
+    const MTLClearColor cc=c.clearColor;
+    pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
+    if(i==0){t0=c.texture;color0Load=pass.colors[0].load;}
+   }
+  }
+  MTLRenderPassDepthAttachmentDescriptor *da=d.depthAttachment;
+  MTLRenderPassStencilAttachmentDescriptor *sa=d.stencilAttachment;
+  if(!attachment(da,pass.depth) || !attachment(sa,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+  if(pass.depth.texture){pass.depth.clear[0]=da.clearDepth;pass.depth.resolve_filter=da.depthResolveFilter;}
+  if(pass.stencil.texture){pass.stencil.clear[0]=sa.clearStencil;pass.stencil.resolve_filter=sa.stencilResolveFilter;}
+ }
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=singleSample() && d.defaultRasterSampleCount?1:d.defaultRasterSampleCount;
  pass.tile_width=d.tileWidth;pass.tile_height=d.tileHeight;pass.imageblock_sample_length=d.imageblockSampleLength;pass.threadgroup_memory_length=d.threadgroupMemoryLength;
  if(d.visibilityResultBuffer) {
@@ -3909,30 +4625,53 @@ static char kUserDictionaryKey;
   [self own:d.visibilityResultBuffer];
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
+ if(self.committed){[self refuse:@"renderCommandEncoder after commit"];return nil;}
  NmbCommandBuffer *handle=_handle;
  const uint64_t mkT0=_cpuProf.active?cpuProfNowNs():0;
- id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
- if(_cpuProf.active && mkT0) _cpuProf.objcMakeEncNs+=(cpuProfNowNs()-mkT0);
- if(made) {
-  ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
-  id<MTLTexture> t0=d.colorAttachments[0].texture;
-  {
-   // tileWidth and tileHeight: the descriptor's, or Metal's default for the pass's samples (32, and 16 at 4 samples).
-   const NSUInteger samples=t0?t0.sampleCount:(NSUInteger)pass.samples;
-   const uint32_t fallback=samples>=4?16:32;
-   ((NBRenderEncoder *)made)->_tileW=d.tileWidth?(uint32_t)d.tileWidth:fallback;
-   ((NBRenderEncoder *)made)->_tileH=d.tileHeight?(uint32_t)d.tileHeight:fallback;
-  }
-  const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
-  if(big) {
-   NBRenderEncoder *encoder=(NBRenderEncoder *)made;
-   encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
-   encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
-  }
-  ((NBRenderEncoder *)made).passKey=(t0?(uint64_t)t0.pixelFormat:0)|((uint64_t)d.colorAttachments[0].loadAction<<16)|
-   (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
+ m47_pool::initOnce();
+ NBRenderEncoder *encoder=[NBRenderEncoder new];
+ encoder.commandBuffer=self;
+ if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
+ if(!gEncodeThread || onEncodeQueue()) {
+  NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+  if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+  encoder->_handle=eh;
+ } else if(__builtin_expect(!diagOn(),1)) {
+  EncodeBatch *b=ensureBatch();
+  b->pin(encoder);
+  const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)b->allocData(&pass,sizeof pass);
+  __unsafe_unretained NBCommandBuffer *cb=self;
+  __unsafe_unretained NBRenderEncoder *enc=encoder;
+  b->add([cb,enc,handle,passCopy]{
+   NmbEncoder *eh=nmb_render_encoder_new(handle,passCopy);
+   if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+   enc->_handle=eh;
+  });
+  if(b->count>=128)encodeFlush();
+ } else {
+  ENCODE(NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+         if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+         encoder->_handle=eh);
  }
- return made;
+ if(_dumpPending.count) {
+  if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
+  [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
+ }
+ if(_cpuProf.active && mkT0) _cpuProf.objcMakeEncNs+=(cpuProfNowNs()-mkT0);
+ {
+  const NSUInteger samples=t0?t0.sampleCount:(NSUInteger)pass.samples;
+  const uint32_t fallback=samples>=4?16:32;
+  encoder->_tileW=pass.tile_width?(uint32_t)pass.tile_width:fallback;
+  encoder->_tileH=pass.tile_height?(uint32_t)pass.tile_height:fallback;
+ }
+ const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
+ if(big) {
+  encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
+  encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
+ }
+ encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
+  (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
+ return (id<MTLRenderCommandEncoder>)encoder;
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
@@ -4053,6 +4792,7 @@ static char kUserDictionaryKey;
  frontStage(traceNumber,self.commitIndex,14);
 }
 - (void)commit {
+ MetalTimeScope mtlScope;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
@@ -4071,6 +4811,7 @@ static char kUserDictionaryKey;
  if(_cpuProf.active) {
   _cpuProf.callerCommitNs=cpuProfNowNs();
   _cpuProf.callerCpuCommitNs=cpuProfThreadCpuNs();
+  _cpuProf.callerMetalNs=tCpuProfMetalNs-_cpuProf.metalStartNs;
   _cpuProf.objcNoteFmtNs=tCpuProfNoteFmtNs-_cpuProf.noteFmtStartNs;
   _cpuProf.objcFlushNs=tCpuProfFlushNs-_cpuProf.flushStartNs;
   _cpuProf.objcFlushCalls=tCpuProfFlushCalls-_cpuProf.flushCallsStart;
@@ -5195,7 +5936,13 @@ static void fillBaseLimits(id device);
   if(d.width==3048 && d.height==2032 && (d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB))
    gFullScreenBgraStride.store(row,std::memory_order_relaxed);
  }
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;[texture countUse];return (id<MTLTexture>)texture;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;
+ {
+  const uint32_t seed=IOSurfaceGetSeed(surface);
+  texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
+  nmb_texture_set_surface_seed(texture.handle,seed);
+ }
+ [texture countUse];return (id<MTLTexture>)texture;
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
@@ -5811,6 +6558,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
    auto supportsManifest=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_submit_manifest");
    if(supportsManifest && supportsManifest()!=0) nmb_device_set_darwin_submit_manifest(gDevice,true);
+   auto setDontCare=(void (*)(void *,uint32_t,bool,bool))dlsym(h,"tu_darwin_set_renderpass_store_dontcare");
+   if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
    if(gPhase1) {
     auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
     auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
@@ -6163,16 +6912,20 @@ static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const ui
  using ull=unsigned long long;
  const char *env=getenv("METAL2VULKAN_PASS_FUSION");
  const unsigned enabled=(env && strcmp(env,"1")==0)?1u:0u;
- char buf[1024]={};
+ uint64_t m47[6]={}; uint32_t m47W=0;
+ (void)nmb_device_phase1_m47_stats(gDevice,m47,6,&m47W);
+ char buf[1280]={};
  int n=snprintf(buf,sizeof buf,
   "{\"schema\":1,\"uptime_us\":%llu,\"pass_fusion_enabled\":%u,"
   "\"fused_pairs\":%llu,\"deferred_parks\":%llu,\"deferred_flushes\":%llu,"
   "\"fused_chain_max\":%llu,\"fused_saved_barriers\":%llu,"
   "\"fb_inpass_enabled\":%llu,\"fb_inpass_barriers\":%llu,\"fb_lazy_begins_saved\":%llu,"
   "\"fb_inpass_cross_pixel_fallbacks\":%llu,"
+  "\"m47\":[%llu,%llu,%llu,%llu,%llu,%llu],"
   "\"pf1\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}\n",
   (ull)nowUs(),enabled,(ull)pfExec[1],(ull)pfExec[2],(ull)pfExec[3],(ull)pfExec[4],(ull)pfExec[5],
   (ull)pfExec[6],(ull)pfExec[7],(ull)pfExec[8],(ull)pfExec[9],
+  (ull)m47[0],(ull)m47[1],(ull)m47[2],(ull)m47[3],(ull)m47[4],(ull)m47[5],
   (ull)(havePf1?pf1[0]:0),(ull)(havePf1?pf1[1]:0),(ull)(havePf1?pf1[2]:0),(ull)(havePf1?pf1[3]:0),
   (ull)(havePf1?pf1[4]:0),(ull)(havePf1?pf1[5]:0),(ull)(havePf1?pf1[6]:0),(ull)(havePf1?pf1[7]:0),
   (ull)(havePf1?pf1[8]:0),(ull)(havePf1?pf1[9]:0),(ull)(havePf1?pf1[10]:0),(ull)(havePf1?pf1[11]:0));
@@ -6207,14 +6960,14 @@ static void phase1WriteCpuProfJsonLocked(mode_t mode) {
  for(unsigned i=0;i<4;++i) {
   const CpuProfTier &t=tiers[i];
   app("%s{\"name\":\"%s\",\"sub\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"
-      "\"c_wall\":%llu,\"c_cpu\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
+      "\"c_wall\":%llu,\"c_cpu\":%llu,\"c_mtl\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
       "\"flsh\":%llu,\"flsh_n\":%llu,\"end_flsh\":%llu,\"fsurf\":%llu,"
       "\"eq_w\":%llu,\"e_wall\":%llu,\"e_cpu\":%llu,\"e_bat\":%llu,"
       "\"m_beg\":%llu,\"m_st\":%llu,\"m_bar\":%llu,\"m_end\":%llu,\"m_fin\":%llu,\"obs3\":%llu,"
       "\"tu_beg\":%llu,\"tu_bind\":%llu,\"tu_drw\":%llu,\"tu_bar\":%llu,\"tu_end\":%llu,\"tu_ecb\":%llu,\"tu_sub\":%llu,"
       "\"r_cpu\":%llu,\"s_cpu\":%llu}",
       i?",":"",kTierNames[i],(ull)t.submits,(ull)t.passes,(ull)t.vkBegins,(ull)t.draws,(ull)t.vkSetCalls,(ull)t.vkBarriers,
-      (ull)(t.callerWallNs/1000),(ull)(t.callerCpuNs/1000),(ull)(t.objcOwnNs/1000),(ull)t.objcOwnCalls,
+      (ull)(t.callerWallNs/1000),(ull)(t.callerCpuNs/1000),(ull)(t.callerMetalNs/1000),(ull)(t.objcOwnNs/1000),(ull)t.objcOwnCalls,
       (ull)(t.objcNoteFmtNs/1000),(ull)(t.objcMakeEncNs/1000),(ull)(t.objcFlushNs/1000),(ull)t.objcFlushCalls,
       (ull)t.objcEndEncFlushes,(ull)(t.flushSurfacesNs/1000),
       (ull)(t.encQueueWaitNs/1000),(ull)(t.encWallNs/1000),(ull)(t.encCpuNs/1000),(ull)t.encBatches,
@@ -6228,14 +6981,14 @@ static void phase1WriteCpuProfJsonLocked(mode_t mode) {
  for(size_t i=0;i<nSamples;++i) {
   const CpuProfSample &x=samples[i];
   app("%s{\"t\":%llu,\"seq\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"
-      "\"c_wall\":%llu,\"c_cpu\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
+      "\"c_wall\":%llu,\"c_cpu\":%llu,\"c_mtl\":%llu,\"own\":%llu,\"own_n\":%llu,\"nfmt\":%llu,\"mkenc\":%llu,"
       "\"flsh\":%llu,\"flsh_n\":%llu,\"end_flsh\":%llu,\"fsurf\":%llu,"
       "\"eq_w\":%llu,\"e_wall\":%llu,\"e_cpu\":%llu,\"e_bat\":%llu,"
       "\"m_beg\":%llu,\"m_st\":%llu,\"m_bar\":%llu,\"m_end\":%llu,\"m_fin\":%llu,\"obs3\":%llu,"
       "\"tu_beg\":%llu,\"tu_bind\":%llu,\"tu_drw\":%llu,\"tu_bar\":%llu,\"tu_end\":%llu,\"tu_ecb\":%llu,\"tu_sub\":%llu,"
       "\"r_cpu\":%llu,\"s_cpu\":%llu}",
       i?",":"",(ull)x.uptimeUs,(ull)x.submitSeq,(ull)x.passes,(ull)x.vkBegins,(ull)x.draws,(ull)x.vkSetCalls,(ull)x.vkBarriers,
-      (ull)x.callerWallUs,(ull)x.callerCpuUs,(ull)x.objcOwnUs,(ull)x.objcOwnCalls,(ull)x.objcNoteFmtUs,(ull)x.objcMakeEncUs,
+      (ull)x.callerWallUs,(ull)x.callerCpuUs,(ull)x.callerMetalUs,(ull)x.objcOwnUs,(ull)x.objcOwnCalls,(ull)x.objcNoteFmtUs,(ull)x.objcMakeEncUs,
       (ull)x.objcFlushUs,(ull)x.objcFlushCalls,(ull)x.objcEndEncFlushes,(ull)x.flushSurfacesUs,
       (ull)x.encQueueWaitUs,(ull)x.encWallUs,(ull)x.encCpuUs,(ull)x.encBatches,
       (ull)x.m2vPassBeginUs,(ull)x.m2vStateDescUs,(ull)x.m2vBarrierPlanUs,(ull)x.m2vPassEndUs,(ull)x.m2vFinishUs,(ull)x.obs3RecordUs,
