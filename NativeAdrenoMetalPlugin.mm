@@ -381,6 +381,15 @@ static id deviceForPort(unsigned port) {
         // m2v-pass-fusion=1: enable OPT-PF Part A same-CB adjacent safe render-encoder fusion (default 0).
         if (bootArgSet("m2v-pass-fusion=1")) setenv("METAL2VULKAN_PASS_FUSION", "1", 1);
         else unsetenv("METAL2VULKAN_PASS_FUSION");
+        // m2v-fb-inpass=1: enable OPT-FB-INPASS in-pass BY_REGION feedback barriers + lazy begin (default 0).
+        if (bootArgSet("m2v-fb-inpass=1")) setenv("METAL2VULKAN_FB_INPASS", "1", 1);
+        else unsetenv("METAL2VULKAN_FB_INPASS");
+        // tu-autotune=1..4: optional Turnip GMEM autotuner mode A/B override (default unset = bandwidth).
+        if (bootArgSet("tu-autotune=1")) setenv("TU_AUTOTUNE", "profiled", 1);
+        else if (bootArgSet("tu-autotune=2")) setenv("TU_AUTOTUNE", "profiled,tune_small", 1);
+        else if (bootArgSet("tu-autotune=3")) setenv("TU_AUTOTUNE", "bandwidth,big_gmem", 1);
+        else if (bootArgSet("tu-autotune=4")) setenv("TU_AUTOTUNE", "prefer_gmem", 1);
+        else unsetenv("TU_AUTOTUNE");
         // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
         if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
         else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");

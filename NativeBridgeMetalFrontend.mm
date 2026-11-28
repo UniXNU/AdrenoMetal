@@ -5942,7 +5942,7 @@ static void phase1WriteImJsonLocked(const uint64_t im[64],mode_t mode) {
  if(snprintf(path,sizeof path,"%s/%s",gPhase1RootDir,fname)<(int)sizeof path)
   writeAtomicFile(path,buf,at,mode);
 }
-static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const uint64_t pfExec[6],mode_t mode) {
+static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const uint64_t pfExec[9],mode_t mode) {
  if(!gPhase1RootDir[0] || !gDevice) return;
  using ull=unsigned long long;
  const char *env=getenv("METAL2VULKAN_PASS_FUSION");
@@ -5952,8 +5952,10 @@ static void phase1WritePfJsonLocked(const uint64_t pf1[12],bool havePf1,const ui
   "{\"schema\":1,\"uptime_us\":%llu,\"pass_fusion_enabled\":%u,"
   "\"fused_pairs\":%llu,\"deferred_parks\":%llu,\"deferred_flushes\":%llu,"
   "\"fused_chain_max\":%llu,\"fused_saved_barriers\":%llu,"
+  "\"fb_inpass_enabled\":%llu,\"fb_inpass_barriers\":%llu,\"fb_lazy_begins_saved\":%llu,"
   "\"pf1\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}\n",
   (ull)nowUs(),enabled,(ull)pfExec[1],(ull)pfExec[2],(ull)pfExec[3],(ull)pfExec[4],(ull)pfExec[5],
+  (ull)pfExec[6],(ull)pfExec[7],(ull)pfExec[8],
   (ull)(havePf1?pf1[0]:0),(ull)(havePf1?pf1[1]:0),(ull)(havePf1?pf1[2]:0),(ull)(havePf1?pf1[3]:0),
   (ull)(havePf1?pf1[4]:0),(ull)(havePf1?pf1[5]:0),(ull)(havePf1?pf1[6]:0),(ull)(havePf1?pf1[7]:0),
   (ull)(havePf1?pf1[8]:0),(ull)(havePf1?pf1[9]:0),(ull)(havePf1?pf1[10]:0),(ull)(havePf1?pf1[11]:0));
@@ -6080,8 +6082,8 @@ extern "C" void native_bridge_metal_phase1_sample(uint64_t sequence) {
    if(nbytes>=40) writeAtomicFile(gPhase1CorrPath,gPhase1CorrBuf,nbytes,fileMode);
   }
   if(haveIm) phase1WriteImJsonLocked(imFull,fileMode);
-  { uint64_t pfExec[6]={}; uint32_t pfExecW=0;
-    if(nmb_device_phase1_pf_exec_report(gDevice,pfExec,6,&pfExecW) && pfExecW==6 && pfExec[0]==1)
+  { uint64_t pfExec[9]={}; uint32_t pfExecW=0;
+    if(nmb_device_phase1_pf_exec_report(gDevice,pfExec,9,&pfExecW) && pfExecW==9 && pfExec[0]==1)
       phase1WritePfJsonLocked(pf1,havePf1,pfExec,fileMode); }
   if(!gPhase1IsObs5) {
    struct stat mst={};

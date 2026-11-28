@@ -506,7 +506,7 @@ bool nmb_device_runtime_metrics_v3(const NmbDevice *, uint64_t *out, uint32_t ca
 bool nmb_device_phase1_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 /* OBS-5 PF1 adjacent render-encoder pass-fusion counters (12 u64 words, [0]=1). */
 bool nmb_device_phase1_pf_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
-/* OPT-PF Part A execution counters (6 u64 words: [1, fused_pairs, deferred_parks, deferred_flushes, fused_chain_max, fused_saved_barriers]). */
+/* OPT-PF Part A + OPT-FB-INPASS execution counters (9 u64 words: [1, fused_pairs, deferred_parks, deferred_flushes, fused_chain_max, fused_saved_barriers, fb_inpass_enabled, fb_inpass_barriers, fb_lazy_begins_saved]). */
 bool nmb_device_phase1_pf_exec_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
 /* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
 bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
