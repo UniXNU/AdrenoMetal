@@ -1,0 +1,153 @@
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index d5c00a27d..27cb73372 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -951,7 +951,7 @@ impl Device {
+             .saturating_mul(1_000_000),
+             reserve_low_water_bytes: parse_env_u64_default(
+                 std::env::var_os("METAL2VULKAN_RESERVE_LOW_WATER_MB").as_deref(),
+-                4,
++                1,
+             )
+             .saturating_mul(1 << 20),
+         };
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f907ed199..66c8ab9c3 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -236,27 +236,26 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+ /// uniform texel buffer counts as a sampled image and a storage one as a storage image against the
+ /// update-after-bind limits, whose least, per stage and per set, is 500,000 on a device that
+ /// supports `descriptorIndexing`.
+-pub(crate) const TEXTURES: u32 = 65_536;
++pub(crate) const TEXTURES: u32 = 16_384;
+ 
+ /// The elements past [`TEXTURES`] in the storage-texture array: runs of single-level storage views,
+ /// each run a texture's levels, which a function written or read at a level other than the
+ /// constant 0 indexes (`crate::arrays`), at indices no grant and no resource ID reaches. They count
+ /// against the storage-image limits beside the arrays a resource ID reaches.
+-pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
++pub(crate) const LEVEL_ELEMENTS: u32 = 4_096;
+ 
+ /// The elements of one run of [`LEVEL_ELEMENTS`]: a texture's levels, at most 16 of a texture of
+-/// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
++/// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 256 runs.
+ pub(crate) const LEVEL_RUN: u32 = 16;
+ 
+ /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
+-/// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
+-/// sampler at every index.
+-pub(crate) const SAMPLERS: u32 = 4000;
++/// to 1,999. Compacted from 4,000 for 8 GiB unified-memory devices.
++pub(crate) const SAMPLERS: u32 = 2_000;
+ 
+ /// The elements past [`SAMPLERS`] in each sampler array: the variants of sampler states bound with
+ /// LOD clamps of their own (`crate::sampler`), at most this many live at once, at indices no grant
+ /// and no resource ID reaches.
+-pub(crate) const SAMPLER_VARIANTS: u32 = 4000;
++pub(crate) const SAMPLER_VARIANTS: u32 = 2_000;
+ 
+ /// The elements of each sampler array: the indices resource IDs reach, then the variants'.
+ pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 149d314f1..c344a8bca 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -38,7 +38,7 @@ use std::time::Duration;
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+-const ALLOCATION_LEN: u64 = 16 << 20;
++const ALLOCATION_LEN: u64 = 4 << 20;
+ 
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+@@ -695,7 +695,7 @@ impl Default for PoolPolicy {
+             lazy_staging: false,
+             trim_reserves: false,
+             reserve_idle_ns: 5_000_000_000,
+-            reserve_low_water_bytes: 4 << 20,
++            reserve_low_water_bytes: 1 << 20,
+         }
+     }
+ }
+@@ -3153,14 +3153,14 @@ mod m6_wired_memory_tests {
+         let policy = PoolPolicy {
+             trim_reserves: true,
+             reserve_idle_ns: 100_000_000,
+-            reserve_low_water_bytes: 4 << 20,
++            reserve_low_water_bytes: 1 << 20,
+             ..PoolPolicy::default()
+         };
+         let pool = Pool::new(None, Counters::new(), 4096, 256, policy);
+         let mut state = pool.lock();
+         assert_eq!(state.reserve_suppressed, [true, true]);
+ 
+-        // Quiet daemon: 64 KiB placed in 16 MiB unit -> 15.94 MiB free >= 4 MiB -> stays suppressed!
++        // Quiet daemon: 64 KiB placed in 4 MiB unit -> 3.94 MiB free >= 1 MiB -> stays suppressed!
+         state.allocations[MemoryClass::Private.index()].push(fake_alloc(
+             1,
+             MemoryClass::Private,
+@@ -3169,12 +3169,12 @@ mod m6_wired_memory_tests {
+             64 << 10,
+             0,
+         ));
+-        state.maybe_rearm_reserve(MemoryClass::Private, 64 << 10, true, 4 << 20);
++        state.maybe_rearm_reserve(MemoryClass::Private, 64 << 10, true, 1 << 20);
+         assert!(state.reserve_suppressed[MemoryClass::Private.index()]);
+ 
+-        // Active WindowServer: 13 MiB placed -> 3 MiB free < 4 MiB -> re-arms block-maker!
+-        state.allocations[MemoryClass::Private.index()][0].placed = 13 << 20;
+-        state.maybe_rearm_reserve(MemoryClass::Private, 1 << 20, true, 4 << 20);
++        // Active WindowServer: 3.25 MiB placed -> 0.75 MiB free < 1 MiB -> re-arms block-maker!
++        state.allocations[MemoryClass::Private.index()][0].placed = 3_328 << 10;
++        state.maybe_rearm_reserve(MemoryClass::Private, 256 << 10, true, 1 << 20);
+         assert!(!state.reserve_suppressed[MemoryClass::Private.index()]);
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
+index 22294ef35..82fbc6dd2 100644
+--- a/crates/metal2vulkan-runtime/src/staging.rs
++++ b/crates/metal2vulkan-runtime/src/staging.rs
+@@ -29,7 +29,7 @@ use std::sync::Arc;
+ pub(crate) const SPAN_ALIGN: u64 = 256;
+ 
+ /// The staging region's bytes.
+-pub(crate) const REGION_LEN: u64 = 16 << 20;
++pub(crate) const REGION_LEN: u64 = 4 << 20;
+ 
+ /// The ring's arithmetic: its spans, oldest first, each with the progress value at which it is
+ /// free.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f228f68e6..eb5b46b9d 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2302;
++pub const SEMANTICS_VERSION: u32 = 2303;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 48083ad73..f4b859372 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -1048,13 +1048,13 @@ fn heap_set(
+ /// texel-buffer array (binding 6): one element per index a texture's resource ID may hold, the
+ /// same index in each (`docs/RESOURCE-ID.md`). A power of two, so an argument buffer's texture
+ /// index masked below it (`lower::access::handle`) is an element of each.
+-pub(crate) const IDENTITY_TEXTURES: u32 = 65_536;
++pub(crate) const IDENTITY_TEXTURES: u32 = 16_384;
+ const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
+ 
+ /// Each sampler array of the identity domains' set 1: bindings 2, 3 and 4, one element per index a
+ /// sampler's resource ID may hold (`docs/RESOURCE-ID.md`). An argument buffer's sampler index not
+ /// below it reads element 0 (`lower::access::handle`).
+-pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
++pub(crate) const IDENTITY_SAMPLERS: u32 = 2_000;
+ 
+ /// Set 1 under the identity domains: the same layout for every pipeline, so the consumer binds one
+ /// set for every command. Binding 0 is the sampled-image array and binding 1 the storage-image

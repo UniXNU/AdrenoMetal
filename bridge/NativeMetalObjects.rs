@@ -8,7 +8,7 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
@@ -18,7 +18,7 @@ use metal2vulkan::pipeline::{
     TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    BlitCommandEncoder, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+    BlitCommandEncoder, BlitOption, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
     DepthStencilState, Device, Event, Fence, LoadAction,
     Region, RenderCommandEncoder, RenderPassDescriptor, Resource as RuntimeResource, ResourceUsage,
     SamplerState, ScissorRect, SharedEvent, StoreAction, Viewport, VisibilityResultMode,
@@ -548,10 +548,7 @@ pub extern "C" fn nmb_system_cache_verdict(accepted: bool, bytes: u64) {
 /// memory back when the system reports memory pressure: how many blocks went.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_release_kept_memory(device: *const NmbDevice) -> usize {
-    guard(0, || {
-        get(device)?;
-        Err("runtime-v2 frees idle allocations on its own 250 ms clock; no synchronous trim API".into())
-    })
+    guard(0, || Ok(get(device)?.0.release_kept_memory()))
 }
 
 /// Discard the device's resources that are Volatile or Empty and idle (NativeMetalPurge.rs): `cause` 0 for the system's memory
@@ -1035,6 +1032,30 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
     })
 }
 
+/// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) on an imported no-copy buffer
+/// so OBS-3 submit manifests sample live `cpu_tag` at submit time (M4.8 P0-B1).
+///
+/// # Safety
+/// `surface_seed` and `surface_context` must remain valid until the buffer's import release callback runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(
+    buffer: *mut NmbBuffer,
+    surface_seed: Option<unsafe extern "C" fn(*const c_void) -> u32>,
+    surface_context: *const c_void,
+) -> bool {
+    guard(false, || {
+        let Some(seed_fn) = surface_seed else {
+            return Ok(true);
+        };
+        if surface_context.is_null() {
+            return Ok(true);
+        }
+        // SAFETY: caller guarantees validity until import release callback runs.
+        unsafe { get(buffer)?.0.slot()?.set_surface_seed_source(seed_fn, surface_context) };
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
     release(buffer)
@@ -1397,6 +1418,14 @@ pub extern "C" fn nmb_buffer_set_purgeable_state(buffer: *const NmbBuffer, state
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_release(texture: *mut NmbTexture) {
     release(texture)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_set_surface_seed(texture: *const NmbTexture, seed: u32) {
+    let _ = guard((), || {
+        get(texture)?.0.slot()?.set_surface_seed(seed);
+        Ok(())
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3341,6 +3370,49 @@ pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode:
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        render(encoder)?
+            .set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?)
+            .map_err(e("depth clip mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_color_store_action(action, index as usize)
+            .map_err(e("color store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_depth_store_action(action)
+            .map_err(e("depth store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+        render(encoder)?
+            .set_stencil_store_action(action)
+            .map_err(e("stencil store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_blend_color(encoder: *mut NmbEncoder, color: *const f32) -> bool {
     guard(false, || {
         if color.is_null() {
@@ -3371,6 +3443,38 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
         render(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
                                                  metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*get(indices)?.0.live()?, offset }, instances,
                                                  base_vertex, base_instance).map_err(e("indexed draw"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                           -> bool {
+    guard(false, || {
+        render(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+                                                  &*get(indirect)?.0.live()?, indirect_offset)
+            .map_err(e("indirect draw"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, primitive: u64, index_type: u64, indices: *mut NmbBuffer,
+                                                   index_offset: u64, indirect: *mut NmbBuffer, indirect_offset: u64) -> bool {
+    guard(false, || {
+        let idx = get(indices)?.0.live()?;
+        let ind = get(indirect)?.0.live()?;
+        render(encoder)?.draw_indexed_primitives_indirect(
+            raw::<PrimitiveType>(primitive, "primitive")?,
+            metal2vulkan_runtime::IndexBuffer {
+                index_type: raw::<IndexType>(index_type, "index type")?,
+                buffer: &*idx,
+                offset: index_offset,
+            },
+            &*ind,
+            indirect_offset,
+        ).map_err(e("indexed indirect draw"))?;
         Ok(true)
     })
 }
@@ -3467,16 +3571,54 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
     })
 }
 
+fn blit_option(options: u64) -> Result<BlitOption, String> {
+    match options {
+        0 => Ok(BlitOption::None),
+        1 => Ok(BlitOption::DepthFromDepthStencil),
+        2 => Ok(BlitOption::StencilFromDepthStencil),
+        _ => Err(format!("unsupported blit option {options:#x}")),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
+                                                     bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
+                                                     level: u64, destination_origin: *const u64, options: u64) -> bool {
+    guard(false, || {
+        let option = blit_option(options)?;
+        blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+            option)
+            .map_err(e("buffer to texture"))?;
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
                                              bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
                                              level: u64, destination_origin: *const u64) -> bool {
+    nmb_blit_buffer_to_texture_options(encoder, source, offset, bytes_per_row, bytes_per_image, extent, destination, slice, level, destination_origin, 0)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
+                                                     source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
+                                                     bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
     guard(false, || {
-        blit(encoder)?.copy_from_buffer(&*get(source)?.0.live()?,
-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? })
-            .map_err(e("buffer to texture"))?;
+        let option = blit_option(options)?;
+        let use_tag = get(encoder)?.command_buffer_id;
+        let src = get(source)?.0.live()?;
+        src.refresh_ycbcr_for_use(use_tag)?;
+        blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+            option)
+            .map_err(e("texture to buffer"))?;
         Ok(true)
     })
 }
@@ -3486,16 +3628,7 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
 pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
                                              source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
                                              bytes_per_row: u64, bytes_per_image: u64) -> bool {
-    guard(false, || {
-        let use_tag = get(encoder)?.command_buffer_id;
-        let src = get(source)?.0.live()?;
-        src.refresh_ycbcr_for_use(use_tag)?;
-        blit(encoder)?.copy_from_texture_to_buffer(&*src,
-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
-            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image })
-            .map_err(e("texture to buffer"))?;
-        Ok(true)
-    })
+    nmb_blit_texture_to_buffer_options(encoder, source, slice, level, source_origin, extent, destination, offset, bytes_per_row, bytes_per_image, 0)
 }
 
 #[unsafe(no_mangle)]
@@ -3590,8 +3723,11 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid viewport array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 6) };
-        let viewports: Vec<_> = v.chunks_exact(6).map(|v| Viewport { origin_x:v[0], origin_y:v[1], width:v[2], height:v[3], znear:v[4], zfar:v[5] }).collect();
-        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
+        let mut viewports = [Viewport { origin_x: 0.0, origin_y: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 1.0 }; 16];
+        for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
+            *dst = Viewport { origin_x: chunk[0], origin_y: chunk[1], width: chunk[2], height: chunk[3], znear: chunk[4], zfar: chunk[5] };
+        }
+        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
         Ok(true)
     })
 }
@@ -3600,8 +3736,11 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid scissor array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 4) };
-        let rects = v.chunks_exact(4).map(scissor).collect::<Result<Vec<_>, _>>()?;
-        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissor rectangles"))?;
+        let mut rects = [ScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
+            *dst = scissor(chunk)?;
+        }
+        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
         Ok(true)
     })
 }
@@ -3691,6 +3830,303 @@ pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut
         unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len()); }
         Ok(true)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_runtime_metrics_v3(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    nmb_device_phase1_report(device, out, capacity_u64.min(48), out_written)
+}
+
+// The first 48 words are v3. Words 48..96 retain every cause and direction from
+// the same observation, and word 96 counts encoders with unresolved accesses.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        // SAFETY: the caller supplies one writable count.
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty phase1 output".into());
+        }
+        let counters = get(device)?.0.counters();
+        let Some(obs) = counters.phase1_snapshot() else { return Ok(false); };
+        let m = counters.metrics();
+        let [rendering_interrupts, address_dispatches] = counters.phase1_runtime_extras();
+        let cause = |i: usize, column: usize| obs[4 * i + column];
+        let total = |column| (0..12).fold(0u64, |sum, i| sum.wrapping_add(cause(i, column)));
+        let imp_total = |i| cause(i, 1).wrapping_add(cause(i, 3));
+        let imp_other = (1..=5).fold(0u64, |sum, i| sum.wrapping_add(imp_total(i)));
+        let values: [u64; 48] = [
+            3,
+            0, // bound_dispatches (absent on UniXNU/metal2vulkan@87a869f7)
+            address_dispatches,
+            rendering_interrupts,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            m.barriers,
+            m.attachment_loop_reads,
+            m.unslotted_attachment_reads,
+            m.attachment_read_copies,
+            m.attachment_read_copy_bytes,
+            obs[48],
+            obs[49],
+            obs[50],
+            obs[51],
+            obs[52],
+            obs[53],
+            obs[54],
+            obs[55],
+            obs[57],
+            obs[58],
+            obs[59],
+            obs[60],
+            obs[61],
+            obs[62],
+            total(2),
+            total(3),
+            total(0),
+            total(1),
+            imp_total(0),
+            imp_total(6),
+            imp_total(7),
+            imp_total(8),
+            imp_total(9),
+            imp_total(10),
+            imp_total(11),
+            imp_other,
+            cause(0, 3),
+            cause(6, 3),
+            cause(7, 3),
+            cause(8, 3),
+            cause(9, 3),
+            cause(10, 3),
+            cause(11, 3),
+        ];
+        let mut report = [0_u64; 97];
+        report[..48].copy_from_slice(&values);
+        report[48..96].copy_from_slice(&obs[..48]);
+        report[96] = obs[56];
+        let n = (capacity_u64 as usize).min(report.len());
+        // SAFETY: out has capacity_u64 writable words and cannot alias this stack array.
+        unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf1 output".into());
+        }
+        let Some(pf) = get(device)?.0.counters().phase1_pf_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_pf_exec_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty pf_exec output".into());
+        }
+        let pf = get(device)?.0.counters().phase1_pf_exec_snapshot();
+        let n = (capacity_u64 as usize).min(pf.len());
+        unsafe { std::ptr::copy_nonoverlapping(pf.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_phase1_turnip_hooks(
+    device: *const NmbDevice,
+    set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    set_submit_seq: Option<unsafe extern "C" fn(u64)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbols resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_phase1_turnip_hooks(set_pass_tag, set_submit_seq); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_store_dontcare_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, bool, bool)>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_store_dontcare_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_turnip_surface_gen_hook(
+    device: *const NmbDevice,
+    hook: Option<unsafe extern "C" fn(u64) -> u64>,
+) -> bool {
+    guard(false, || {
+        // SAFETY: host frontend passes symbol resolved from the loaded Turnip dylib.
+        unsafe { get(device)?.0.counters().set_turnip_surface_gen_hook(hook); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_m47_stats(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 < 6 {
+            return Ok(false);
+        }
+        let stats = get(device)?.0.counters().phase1_m47_stats();
+        unsafe {
+            std::ptr::copy_nonoverlapping(stats.as_ptr(), out, 6);
+            if !out_written.is_null() {
+                *out_written = 6;
+            }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_darwin_submit_manifest(
+    device: *const NmbDevice, enabled: bool,
+) -> bool {
+    guard(false, || {
+        get(device)?.0.counters().set_darwin_submit_manifest(enabled);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_report(
+    device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
+) -> bool {
+    if !out_written.is_null() {
+        unsafe { *out_written = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || capacity_u64 == 0 {
+            return Err("null or empty im1 output".into());
+        }
+        let Some(im) = get(device)?.0.counters().phase1_im_snapshot() else { return Ok(false); };
+        let n = (capacity_u64 as usize).min(im.len());
+        unsafe { std::ptr::copy_nonoverlapping(im.as_ptr(), out, n); }
+        if !out_written.is_null() {
+            unsafe { *out_written = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_im_top16(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty im top16 output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_im_top16();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 16), 16); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_phase1_ic3_detail(
+    device: *const NmbDevice, out: *mut u64, max_entries: u32, out_entries: *mut u32,
+) -> bool {
+    if !out_entries.is_null() {
+        unsafe { *out_entries = 0; }
+    }
+    guard(false, || {
+        if out.is_null() || max_entries == 0 {
+            return Err("null or empty ic3 detail output".into());
+        }
+        let entries = get(device)?.0.counters().phase1_ic3_detail();
+        let n = (max_entries as usize).min(entries.len());
+        for (i, row) in entries.iter().take(n).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(i * 18), 18); }
+        }
+        if !out_entries.is_null() {
+            unsafe { *out_entries = n as u32; }
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_cpu_prof(
+    command_buffer: *const NmbCommandBuffer, out24: *mut u64,
+) -> bool {
+    guard(false, || {
+        if out24.is_null() {
+            return Err("null cpu_prof output".into());
+        }
+        let Some(words) = get(command_buffer)?.0.cpu_prof_snapshot() else {
+            return Ok(false);
+        };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out24, 24); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_set_obs5_context(
+    buffer: *const NmbCommandBuffer, scene_id: u32, frame_id: u32,
+) {
+    let _ = guard((), || {
+        get(buffer)?.0.set_obs5_context(scene_id, frame_id);
+        Ok(())
+    });
 }
 
 #[derive(Default)]

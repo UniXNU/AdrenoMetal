@@ -1,0 +1,1894 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index bb5ece9db..ac2395c7b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -178,6 +178,8 @@ struct CbState {
+     encoding: bool,
+     /// From its commit until it retires: its pair of timestamp queries, where it took one.
+     stamps: Option<Pair>,
++    /// M4.6 `METAL2VULKAN_CPU_PROF=1` finalized per-CB CPU recording & submit profile.
++    cpu_prof: Option<[u64; 24]>,
+ }
+ 
+ impl CbState {
+@@ -245,6 +247,8 @@ pub(crate) struct Building {
+     pub(crate) prev_render: Option<crate::counters::FusionEncoderSummary>,
+     /// OPT-PF Part A: open `vkCmdBeginRendering` parked from a fusible render encoder.
+     pub(crate) deferred_rendering: Option<crate::render_encoder::DeferredRendering>,
++    /// M4.6 `METAL2VULKAN_CPU_PROF=1` zero-alloc per-CB exclusive CPU profiler accumulator.
++    pub(crate) cpu_prof: crate::cpu_prof::CpuProfAcc,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -419,6 +423,7 @@ impl CommandBuffer {
+         } else {
+             0
+         };
++        let cpu_prof = crate::cpu_prof::CpuProfAcc::new(device.core().counters.cpu_prof);
+         CommandBuffer {
+             inner: Arc::new(CbInner {
+                 queue,
+@@ -465,11 +470,13 @@ impl CommandBuffer {
+                         obs5_frame_id: 0,
+                         prev_render: None,
+                         deferred_rendering: None,
++                        cpu_prof,
+                     }),
+                     ended: None,
+                     times: Times::default(),
+                     encoding: false,
+                     stamps: None,
++                    cpu_prof: None,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -733,6 +740,10 @@ impl CommandBuffer {
+             return Err(error);
+         }
+         (building.device.core().counters).add(&mut building.tally);
++        let cpu_prof_words = building
++            .cpu_prof
++            .enabled
++            .then(|| building.cpu_prof.finish_recording());
+         let Building {
+             device,
+             gpu,
+@@ -743,6 +754,7 @@ impl CommandBuffer {
+         } = building;
+         state.times.kernel_start = times::host_time();
+         state.stamps = stamps;
++        state.cpu_prof = cpu_prof_words;
+         // Its drawables are presented: the presentation engine's once it has run.
+         for (drawable, _) in &presents {
+             drawable.presented();
+@@ -888,6 +900,11 @@ impl CommandBuffer {
+         self.state().error
+     }
+ 
++    /// M4.6 `METAL2VULKAN_CPU_PROF=1`: finalized 24-word exclusive CPU profile for this command buffer.
++    pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]> {
++        self.state().cpu_prof
++    }
++
+     /// `kernelStartTime`, in nanoseconds of [`host_time`](crate::host_time) where Metal gives
+     /// seconds: the host time at the commit, and once it is scheduled, the kernel end time of its
+     /// queue's command buffer before it where that is later, since Metal begins scheduling a
+@@ -1016,22 +1033,36 @@ impl Building {
+ 
+     fn finish(&mut self) -> Result<(), Error> {
+         self.flush_deferred_rendering();
+-        if self.nothing_for_gpu() {
+-            return Ok(());
+-        }
+-        if self.last().command.is_none() {
+-            if self.started && self.stamps.is_none() && self.presents.is_empty() {
+-                return self.close(&[], None);
++        let prof_on = self.cpu_prof.enabled;
++        let (t0, inner0) = if prof_on {
++            (crate::cpu_prof::now_ns(), self.cpu_prof.total_tu_ns())
++        } else {
++            (0, 0)
++        };
++        let res = (|| -> Result<(), Error> {
++            if self.nothing_for_gpu() {
++                return Ok(());
++            }
++            if self.last().command.is_none() {
++                if self.started && self.stamps.is_none() && self.presents.is_empty() {
++                    return self.close(&[], None);
++                }
++                self.begin()?;
+             }
+-            self.begin()?;
++            let moves: Vec<vk::ImageMemoryBarrier2<'static>> = (self.presents.iter())
++                .map(|(drawable, _)| drawable.present_barrier())
++                .collect();
++            let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
++            self.last().binary = ready;
++            let end = self.stamps;
++            self.close(&moves, end)
++        })();
++        if prof_on {
++            let elapsed = crate::cpu_prof::now_ns().saturating_sub(t0);
++            let inner = self.cpu_prof.total_tu_ns().saturating_sub(inner0);
++            crate::cpu_prof::CpuProfAcc::add_exclusive(&mut self.cpu_prof.m2v_finish_ns, elapsed, inner);
+         }
+-        let moves: Vec<vk::ImageMemoryBarrier2<'static>> = (self.presents.iter())
+-            .map(|(drawable, _)| drawable.present_barrier())
+-            .collect();
+-        let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
+-        self.last().binary = ready;
+-        let end = self.stamps;
+-        self.close(&moves, end)
++        res
+     }
+ 
+     /// Nothing for the GPU: no segment holds commands, a wait or a signal, and no drawable is
+@@ -1102,7 +1133,7 @@ impl Building {
+                 // completes, and may read after an event the segment signals.
+                 let host = self.host_written || !self.last().signals.is_empty();
+                 self.host_written = false;
+-                record::end(&core.device, command, host, moves, end, &core.counters)
++                record::end(&core.device, command, host, moves, end, &core.counters, &mut self.cpu_prof)
+             }
+             None => Ok(()),
+         }
+@@ -1573,7 +1604,16 @@ impl Building {
+         range: Option<crate::obs3::ImportedRange>,
+         access: Access,
+     ) {
+-        self.last().manifest.record_range(range, access);
++        if self.cpu_prof.enabled {
++            let t0 = crate::cpu_prof::now_ns();
++            self.last().manifest.record_range(range, access);
++            self.cpu_prof.obs3_record_ns = self
++                .cpu_prof
++                .obs3_record_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++        } else {
++            self.last().manifest.record_range(range, access);
++        }
+     }
+ 
+     pub(crate) fn record_manifest_buffer(&mut self, buffer: &BufferInner, access: Access) {
+@@ -1807,6 +1847,16 @@ impl CbInner {
+     /// The last segment joined a submission at `now`: passed to `vkQueueSubmit2` at once, or held
+     /// in its queue's group. With `handlers`, its scheduled handlers are still to run
+     /// ([`run_scheduled`]), and a wait for its scheduling waits for them.
++    pub(crate) fn note_cpu_prof_submit(&self, submit_seq: u64, queue_submit_ns: u64, submit_end_us: u64, submit_cpu_ns: u64) {
++        let mut state = lock(&self.state);
++        if let Some(ref mut w) = state.cpu_prof {
++            w[16] = w[16].saturating_add(queue_submit_ns);
++            w[17] = submit_seq;
++            w[19] = submit_end_us;
++            w[21] = w[21].saturating_add(submit_cpu_ns);
++        }
++    }
++
+     pub(crate) fn scheduled(&self, now: u64, handlers: bool) {
+         let mut state = lock(&self.state);
+         state.status = CommandBufferStatus::Scheduled;
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 29d8825bf..252007814 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -647,6 +647,8 @@ pub struct OverCopyKind {
+ #[derive(Clone)]
+ pub struct Counters {
+     pub(crate) phase1: bool,
++    pub(crate) phase1_im_detail: bool,
++    pub(crate) cpu_prof: bool,
+     pub(crate) pid: u32,
+     pub(crate) proc_role: u32,
+     atomics: Arc<Atomics>,
+@@ -867,8 +869,10 @@ struct Atomics {
+     obs5_pf_counts: [AtomicU64; 12],
+     /// OPT-PF Part A + OPT-FB-INPASS execution counters:
+     /// [fused_pairs, deferred_parks, deferred_flushes, fused_chain_max, fused_saved_barriers,
+-    ///  fb_inpass_enabled, fb_inpass_barriers, fb_lazy_begins_saved].
+-    obs5_pf_exec: [AtomicU64; 8],
++    ///  fb_inpass_enabled, fb_inpass_barriers, fb_lazy_begins_saved, fb_inpass_cross_pixel_fallbacks].
++    obs5_pf_exec: [AtomicU64; 9],
++    /// M4.6 `SHENG_PHASE1_IM_DETAIL=1` bounded IC3 > 256 KiB detail table across all OverCause variants.
++    ic3_detail: crate::obs3::Ic3DetailTable,
+     obs5_turnip_pass_tag_fn: AtomicUsize,
+     obs5_turnip_submit_seq_fn: AtomicUsize,
+     obs5_rendering_interrupts: AtomicU64,
+@@ -1013,6 +1017,8 @@ impl Counters {
+     /// Counters at zero, for a new device.
+     pub(crate) fn new() -> Counters {
+         let phase1 = std::env::var_os("SHENG_PHASE1_OBS").as_deref() == Some(std::ffi::OsStr::new("1"));
++        let phase1_im_detail = std::env::var_os("SHENG_PHASE1_IM_DETAIL").as_deref() == Some(std::ffi::OsStr::new("1"));
++        let cpu_prof = crate::cpu_prof::env_enabled();
+         let pid = std::process::id();
+         let proc_role = {
+             let exe = std::env::current_exe().ok();
+@@ -1027,6 +1033,8 @@ impl Counters {
+         };
+         Counters {
+             phase1,
++            phase1_im_detail,
++            cpu_prof,
+             pid,
+             proc_role,
+             atomics: Arc::default(),
+@@ -1650,8 +1658,9 @@ impl Counters {
+ 
+     /// OPT-PF Part A + OPT-FB-INPASS execution snapshot (`[1, fused_pairs, deferred_parks,
+     /// deferred_flushes, fused_chain_max, fused_saved_barriers, fb_inpass_enabled,
+-    /// fb_inpass_barriers, fb_lazy_begins_saved]`). Always populated regardless of `SHENG_PHASE1_OBS`.
+-    pub fn phase1_pf_exec_snapshot(&self) -> [u64; 9] {
++    /// fb_inpass_barriers, fb_lazy_begins_saved, fb_inpass_cross_pixel_fallbacks]`).
++    /// Always populated regardless of `SHENG_PHASE1_OBS`.
++    pub fn phase1_pf_exec_snapshot(&self) -> [u64; 10] {
+         let e = &self.atomics.obs5_pf_exec;
+         [
+             1,
+@@ -1663,9 +1672,14 @@ impl Counters {
+             e[5].load(Relaxed),
+             e[6].load(Relaxed),
+             e[7].load(Relaxed),
++            e[8].load(Relaxed),
+         ]
+     }
+ 
++    pub(crate) fn note_fb_inpass_cross_pixel_fallback(&self) {
++        self.atomics.obs5_pf_exec[8].fetch_add(1, Relaxed);
++    }
++
+     pub(crate) fn set_fb_inpass_enabled(&self, enabled: bool) {
+         self.atomics.obs5_pf_exec[5].store(u64::from(enabled), Relaxed);
+     }
+@@ -1782,6 +1796,22 @@ impl Counters {
+         self.atomics.im.record_submit(im_upload_bytes);
+     }
+ 
++    pub(crate) fn record_ic3_create(&self, info: crate::obs3::Ic3DiagInfo) -> crate::obs3::Ic3CopyMeta {
++        self.atomics.ic3_detail.record_create(info)
++    }
++
++    pub(crate) fn record_ic3_copy(&self, meta: crate::obs3::Ic3CopyMeta, into: bool, bytes: u64) {
++        self.atomics.ic3_detail.record_copy(meta, into, bytes);
++    }
++
++    /// Bounded M4.6 `IC3 > 256 KiB` detail tuples across `Pitch`/`RenderReach`/`Alignment`/`ImageMemory`.
++    pub fn phase1_ic3_detail(&self) -> Vec<[u64; 18]> {
++        if !self.phase1_im_detail {
++            return Vec::new();
++        }
++        self.atomics.ic3_detail.snapshot()
++    }
++
+     /// Optional INV-IM `ImageMemory` sub-cause & cross-tabulation snapshot (`IM1`, 64 `u64` words).
+     pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]> {
+         if !self.phase1 {
+diff --git a/crates/metal2vulkan-runtime/src/cpu_prof.rs b/crates/metal2vulkan-runtime/src/cpu_prof.rs
+new file mode 100644
+index 000000000..60e758128
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/cpu_prof.rs
+@@ -0,0 +1,175 @@
++//! M4.6 single-frame exclusive CPU recording profiler (`METAL2VULKAN_CPU_PROF=1`, default OFF).
++//!
++//! Zero heap allocations and zero locks on the recording hot path: each `Building` embeds one
++//! `CpuProfAcc` POD struct. Outer `m2v` phases subtract the exact delta of inner Turnip Vulkan
++//! calls (`tu_*`) so every bucket is strictly exclusive and sums cleanly.
++
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++unsafe extern "C" {
++    fn clock_gettime_nsec_np(clock_id: i32) -> u64;
++}
++
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++const CLOCK_UPTIME_RAW: i32 = 8;
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
++
++pub(crate) fn env_enabled() -> bool {
++    std::env::var_os("METAL2VULKAN_CPU_PROF").as_deref() == Some(std::ffi::OsStr::new("1"))
++}
++
++#[inline]
++pub(crate) fn now_ns() -> u64 {
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    {
++        // SAFETY: Darwin libc clock_gettime_nsec_np with valid CLOCK_UPTIME_RAW (8).
++        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
++    }
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    {
++        crate::host_time()
++    }
++}
++
++#[inline]
++pub(crate) fn thread_cpu_ns() -> u64 {
++    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    {
++        // SAFETY: Darwin libc clock_gettime_nsec_np with valid CLOCK_THREAD_CPUTIME_ID (16).
++        unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
++    }
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    {
++        0
++    }
++}
++
++/// Per-CommandBuffer POD accumulator for `METAL2VULKAN_CPU_PROF=1`.
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct CpuProfAcc {
++    pub(crate) enabled: bool,
++    pub(crate) passes: u64,
++    pub(crate) vk_begins: u64,
++    pub(crate) draws: u64,
++    pub(crate) vk_set_calls: u64,
++    pub(crate) vk_barriers: u64,
++    pub(crate) m2v_pass_begin_ns: u64,
++    pub(crate) m2v_state_desc_ns: u64,
++    pub(crate) m2v_barrier_plan_ns: u64,
++    pub(crate) m2v_pass_end_ns: u64,
++    pub(crate) m2v_finish_ns: u64,
++    pub(crate) tu_begin_rendering_ns: u64,
++    pub(crate) tu_bind_set_ns: u64,
++    pub(crate) tu_draw_ns: u64,
++    pub(crate) tu_barrier_ns: u64,
++    pub(crate) tu_end_rendering_ns: u64,
++    pub(crate) tu_end_cb_ns: u64,
++    pub(crate) tu_queue_submit_ns: u64,
++    pub(crate) submit_seq: u64,
++    pub(crate) record_start_us: u64,
++    pub(crate) submit_end_us: u64,
++    pub(crate) record_thread_cpu_ns: u64,
++    pub(crate) submit_thread_cpu_ns: u64,
++    pub(crate) obs3_record_ns: u64,
++    record_cpu_start_ns: u64,
++}
++
++impl CpuProfAcc {
++    pub(crate) fn new(enabled: bool) -> Self {
++        let mut acc = Self {
++            enabled,
++            ..Self::default()
++        };
++        if enabled {
++            acc.record_start_us = now_ns() / 1000;
++            acc.record_cpu_start_ns = thread_cpu_ns();
++        }
++        acc
++    }
++
++    #[inline]
++    pub(crate) fn total_tu_ns(&self) -> u64 {
++        self.tu_begin_rendering_ns
++            .saturating_add(self.tu_bind_set_ns)
++            .saturating_add(self.tu_draw_ns)
++            .saturating_add(self.tu_barrier_ns)
++            .saturating_add(self.tu_end_rendering_ns)
++            .saturating_add(self.tu_end_cb_ns)
++            .saturating_add(self.tu_queue_submit_ns)
++    }
++
++    #[inline]
++    pub(crate) fn total_draw_inner_ns(&self) -> u64 {
++        self.total_tu_ns()
++            .saturating_add(self.m2v_barrier_plan_ns)
++            .saturating_add(self.obs3_record_ns)
++    }
++
++    #[inline]
++    pub(crate) fn add_exclusive(slot: &mut u64, elapsed_ns: u64, inner_delta_ns: u64) {
++        *slot = slot.saturating_add(elapsed_ns.saturating_sub(inner_delta_ns));
++    }
++
++    pub(crate) fn finish_recording(&mut self) -> [u64; 24] {
++        if self.enabled && self.record_cpu_start_ns != 0 {
++            self.record_thread_cpu_ns = thread_cpu_ns().saturating_sub(self.record_cpu_start_ns);
++        }
++        self.to_words()
++    }
++
++    pub(crate) fn to_words(&self) -> [u64; 24] {
++        [
++            self.passes,
++            self.vk_begins,
++            self.draws,
++            self.vk_set_calls,
++            self.vk_barriers,
++            self.m2v_pass_begin_ns,
++            self.m2v_state_desc_ns,
++            self.m2v_barrier_plan_ns,
++            self.m2v_pass_end_ns,
++            self.m2v_finish_ns,
++            self.tu_begin_rendering_ns,
++            self.tu_bind_set_ns,
++            self.tu_draw_ns,
++            self.tu_barrier_ns,
++            self.tu_end_rendering_ns,
++            self.tu_end_cb_ns,
++            self.tu_queue_submit_ns,
++            self.submit_seq,
++            self.record_start_us,
++            self.submit_end_us,
++            self.record_thread_cpu_ns,
++            self.submit_thread_cpu_ns,
++            self.obs3_record_ns,
++            u64::from(self.enabled),
++        ]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn exclusive_subtraction_prevents_double_counting() {
++        let mut acc = CpuProfAcc::new(true);
++        let inner0 = acc.total_tu_ns();
++        acc.tu_begin_rendering_ns += 300;
++        acc.tu_barrier_ns += 150;
++        let inner_delta = acc.total_tu_ns().saturating_sub(inner0);
++        CpuProfAcc::add_exclusive(&mut acc.m2v_pass_begin_ns, 1000, inner_delta);
++        assert_eq!(acc.m2v_pass_begin_ns, 550);
++        assert_eq!(
++            acc.m2v_pass_begin_ns + acc.tu_begin_rendering_ns + acc.tu_barrier_ns,
++            1000
++        );
++        CpuProfAcc::add_exclusive(&mut acc.m2v_pass_begin_ns, 50, 120);
++        assert_eq!(acc.m2v_pass_begin_ns, 550);
++        let w = acc.to_words();
++        assert_eq!(w[5], 550);
++        assert_eq!(w[10], 300);
++        assert_eq!(w[13], 150);
++        assert_eq!(w[23], 1);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index dc82205e8..c8fe45732 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -20,6 +20,7 @@ mod command;
+ mod complete;
+ mod copy_out;
+ mod counters;
++mod cpu_prof;
+ #[cfg(windows)]
+ mod d3d11;
+ mod depth_stencil;
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+index 1a9519969..863053149 100644
+--- a/crates/metal2vulkan-runtime/src/obs3.rs
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -535,6 +535,188 @@ impl ImCounters {
+     }
+ }
+ 
++
++/// M4.6 `phase1-im-detail=1` diagnostic tuple for `IC3 > 256 KiB` shadow copies across all
++/// `OverCause` variants (`Pitch`, `RenderReach`, `Alignment`, `ImageMemory`).
++#[derive(Clone, Copy)]
++pub(crate) struct Ic3DiagInfo {
++    pub(crate) cause: u8, // 0=Pitch, 1=RenderReach, 2=Alignment, 3=ImageMemory
++    pub(crate) explicit_modifier: bool,
++    pub(crate) imported: bool,
++    pub(crate) stage: u8, // 0=layout_check, 1=early_pitch_check, 2=create_image_err
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) layout_offset: u64,
++    pub(crate) bytes_per_row: u64,
++    pub(crate) row_pitch: u64,
++    pub(crate) plane_len: u64,
++    pub(crate) layout_size: u64,
++    pub(crate) req_size: u64,
++    pub(crate) vk_format: vk::Format,
++    pub(crate) usage: TextureUsage,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Ic3CopyMeta {
++    pub(crate) slot: u16,
++}
++
++const IC3_DETAIL_CAP: usize = 32;
++pub(crate) const IC3_DETAIL_MIN_BYTES: u64 = 256 * 1024;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Ic3DetailKey {
++    cause: u8,
++    width: u32,
++    height: u32,
++    layout_offset: u64,
++    bytes_per_row: u64,
++    row_pitch: u64,
++    plane_len: u64,
++    layout_size: u64,
++    req_size: u64,
++    vk_format_raw: i32,
++    usage_bits: u32,
++    flags: u32, // bit0 explicit_modifier, bit1 imported
++}
++
++struct Ic3SlotCounters {
++    creates: AtomicU64,
++    upload_copies: AtomicU64,
++    upload_bytes: AtomicU64,
++    readback_copies: AtomicU64,
++    readback_bytes: AtomicU64,
++    small_copies: AtomicU64,
++}
++
++impl Default for Ic3SlotCounters {
++    fn default() -> Self {
++        Self {
++            creates: AtomicU64::new(0),
++            upload_copies: AtomicU64::new(0),
++            upload_bytes: AtomicU64::new(0),
++            readback_copies: AtomicU64::new(0),
++            readback_bytes: AtomicU64::new(0),
++            small_copies: AtomicU64::new(0),
++        }
++    }
++}
++
++pub(crate) struct Ic3DetailTable {
++    keys: Mutex<Vec<Ic3DetailKey>>,
++    slots: Box<[Ic3SlotCounters]>,
++}
++
++impl Default for Ic3DetailTable {
++    fn default() -> Self {
++        let mut slots = Vec::with_capacity(IC3_DETAIL_CAP);
++        for _ in 0..IC3_DETAIL_CAP {
++            slots.push(Ic3SlotCounters::default());
++        }
++        Self {
++            keys: Mutex::new(Vec::new()),
++            slots: slots.into_boxed_slice(),
++        }
++    }
++}
++
++impl Ic3DetailTable {
++    pub(crate) fn record_create(&self, info: Ic3DiagInfo) -> Ic3CopyMeta {
++        let flags = u32::from(info.explicit_modifier)
++            | (u32::from(info.imported) << 1)
++            | (u32::from(info.stage) << 2);
++        let key = Ic3DetailKey {
++            cause: info.cause,
++            width: info.width,
++            height: info.height,
++            layout_offset: info.layout_offset,
++            bytes_per_row: info.bytes_per_row,
++            row_pitch: info.row_pitch,
++            plane_len: info.plane_len,
++            layout_size: info.layout_size,
++            req_size: info.req_size,
++            vk_format_raw: info.vk_format.as_raw(),
++            usage_bits: (u32::from(info.usage.contains(TextureUsage::SHADER_READ)) << 0)
++                | (u32::from(info.usage.contains(TextureUsage::SHADER_WRITE)) << 1)
++                | (u32::from(info.usage.contains(TextureUsage::RENDER_TARGET)) << 2)
++                | (u32::from(info.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW)) << 4),
++            flags,
++        };
++        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
++        let slot = if let Some(idx) = keys.iter().position(|k| *k == key) {
++            idx
++        } else if keys.len() < IC3_DETAIL_CAP {
++            let idx = keys.len();
++            keys.push(key);
++            idx
++        } else {
++            IC3_DETAIL_CAP
++        };
++        drop(keys);
++        if slot < IC3_DETAIL_CAP {
++            self.slots[slot].creates.fetch_add(1, Relaxed);
++        }
++        Ic3CopyMeta { slot: slot as u16 }
++    }
++
++    pub(crate) fn record_copy(&self, meta: Ic3CopyMeta, into: bool, bytes: u64) {
++        let slot = meta.slot as usize;
++        if slot >= IC3_DETAIL_CAP {
++            return;
++        }
++        let s = &self.slots[slot];
++        if bytes <= IC3_DETAIL_MIN_BYTES {
++            s.small_copies.fetch_add(1, Relaxed);
++            return;
++        }
++        if into {
++            s.upload_copies.fetch_add(1, Relaxed);
++            s.upload_bytes.fetch_add(bytes, Relaxed);
++        } else {
++            s.readback_copies.fetch_add(1, Relaxed);
++            s.readback_bytes.fetch_add(bytes, Relaxed);
++        }
++    }
++
++    /// Snapshot sorted by `(upload_bytes + readback_bytes)` descending:
++    /// `[cause, w, h, layout_offset, bpr, row_pitch, plane_len, layout_size, req_size,
++    ///   vk_format, usage, flags, creates, up_n, up_b, rb_n, rb_b, small_copies]`.
++    pub(crate) fn snapshot(&self) -> Vec<[u64; 18]> {
++        let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone();
++        let mut rows: Vec<[u64; 18]> = Vec::with_capacity(keys.len());
++        for (i, k) in keys.iter().enumerate() {
++            let s = &self.slots[i];
++            let up_n = s.upload_copies.load(Relaxed);
++            let up_b = s.upload_bytes.load(Relaxed);
++            let rb_n = s.readback_copies.load(Relaxed);
++            let rb_b = s.readback_bytes.load(Relaxed);
++            let small = s.small_copies.load(Relaxed);
++            rows.push([
++                u64::from(k.cause),
++                u64::from(k.width),
++                u64::from(k.height),
++                k.layout_offset,
++                k.bytes_per_row,
++                k.row_pitch,
++                k.plane_len,
++                k.layout_size,
++                k.req_size,
++                k.vk_format_raw as u32 as u64,
++                u64::from(k.usage_bits),
++                u64::from(k.flags),
++                s.creates.load(Relaxed),
++                up_n,
++                up_b,
++                rb_n,
++                rb_b,
++                small,
++            ]);
++        }
++        rows.sort_by(|a, b| (b[14] + b[16]).cmp(&(a[14] + a[16])).then_with(|| b[12].cmp(&a[12])));
++        rows
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -739,4 +921,57 @@ mod tests {
+         assert_eq!(top[1][0], 656);
+         assert_eq!(top[1][13], 10_000_000);
+     }
++
++    #[test]
++    fn ic3_detail_tracks_gt256k_and_directions() {
++        let tbl = Ic3DetailTable::default();
++        let m_pitch = tbl.record_create(Ic3DiagInfo {
++            cause: 0,
++            explicit_modifier: true,
++            imported: true,
++            stage: 0,
++            width: 500,
++            height: 400,
++            layout_offset: 0,
++            bytes_per_row: 2000,
++            row_pitch: 2048,
++            plane_len: 800_000,
++            layout_size: 819_200,
++            req_size: 819_200,
++            vk_format: vk::Format::B8G8R8A8_UNORM,
++            usage: TextureUsage::SHADER_READ,
++        });
++        let m_rr = tbl.record_create(Ic3DiagInfo {
++            cause: 1,
++            explicit_modifier: false,
++            imported: true,
++            stage: 0,
++            width: 2000,
++            height: 1501,
++            layout_offset: 0,
++            bytes_per_row: 8000,
++            row_pitch: 8000,
++            plane_len: 12_008_000,
++            layout_size: 12_032_000,
++            req_size: 12_032_000,
++            vk_format: vk::Format::B8G8R8A8_UNORM,
++            usage: TextureUsage::RENDER_TARGET,
++        });
++        tbl.record_copy(m_pitch, true, 128 * 1024);
++        tbl.record_copy(m_pitch, true, 700 * 1024);
++        tbl.record_copy(m_rr, true, 12_008_000);
++        tbl.record_copy(m_rr, false, 12_008_000);
++        let snap = tbl.snapshot();
++        assert_eq!(snap.len(), 2);
++        assert_eq!(snap[0][0], 1);
++        assert_eq!(snap[0][13], 1);
++        assert_eq!(snap[0][14], 12_008_000);
++        assert_eq!(snap[0][15], 1);
++        assert_eq!(snap[0][16], 12_008_000);
++        assert_eq!(snap[1][0], 0);
++        assert_eq!(snap[1][4], 2000);
++        assert_eq!(snap[1][5], 2048);
++        assert_eq!(snap[1][13], 1);
++        assert_eq!(snap[1][17], 1);
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 2243b12d0..8171647c7 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -520,6 +520,9 @@ pub(crate) unsafe fn record_side(
+                     im_upload_bytes = im_upload_bytes.saturating_add(copy.bytes);
+                 }
+             }
++            if let Some(ic3) = copy.ic3_meta {
++                counters.record_ic3_copy(ic3, into, copy.bytes);
++            }
+         }
+         device.cmd_pipeline_barrier2(
+             command,
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index f042d4bc6..11f94c5ad 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -788,6 +788,27 @@ impl Pass {
+         unsafe { device.cmd_begin_rendering(command, &info) };
+     }
+ 
++    pub(crate) unsafe fn begin_timed(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        resuming: bool,
++        prof: &mut crate::cpu_prof::CpuProfAcc,
++    ) {
++        if prof.enabled {
++            let t0 = crate::cpu_prof::now_ns();
++            // SAFETY: identical to `begin`.
++            unsafe { self.begin(device, command, resuming) };
++            prof.tu_begin_rendering_ns = prof
++                .tu_begin_rendering_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++            prof.vk_begins = prof.vk_begins.saturating_add(1);
++        } else {
++            // SAFETY: identical to `begin`.
++            unsafe { self.begin(device, command, resuming) };
++        }
++    }
++
+     /// Checks `d` on the device of `core`.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's texture or visibility result buffer;
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 228c92872..0022198d2 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -142,6 +142,7 @@ pub(crate) fn end(
+     images: &[vk::ImageMemoryBarrier2<'_>],
+     stamp: Option<Pair>,
+     counters: &Counters,
++    prof: &mut crate::cpu_prof::CpuProfAcc,
+ ) -> Result<(), Error> {
+     let barrier = [memory_barrier(match host {
+         true => Reach::Host,
+@@ -152,7 +153,16 @@ pub(crate) fn end(
+         .image_memory_barriers(images);
+     // SAFETY: the buffer is recording, outside any rendering; each image is the device's, in the
+     // layout its move names.
+-    unsafe { device.cmd_pipeline_barrier2(buffer, &dependency) };
++    if prof.enabled {
++        let t0 = crate::cpu_prof::now_ns();
++        unsafe { device.cmd_pipeline_barrier2(buffer, &dependency) };
++        prof.tu_barrier_ns = prof
++            .tu_barrier_ns
++            .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++        prof.vk_barriers = prof.vk_barriers.saturating_add(1);
++    } else {
++        unsafe { device.cmd_pipeline_barrier2(buffer, &dependency) };
++    }
+     counters.count(Metric::Barriers);
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     if host {
+@@ -162,7 +172,17 @@ pub(crate) fn end(
+         times::write_end(device, buffer, pair.pool, pair.first);
+     }
+     // SAFETY: the buffer is recording.
+-    unsafe { device.end_command_buffer(buffer) }.map_err(Error::vulkan("vkEndCommandBuffer"))
++    if prof.enabled {
++        let t0 = crate::cpu_prof::now_ns();
++        let res = unsafe { device.end_command_buffer(buffer) }
++            .map_err(Error::vulkan("vkEndCommandBuffer"));
++        prof.tu_end_cb_ns = prof
++            .tu_end_cb_ns
++            .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++        res
++    } else {
++        unsafe { device.end_command_buffer(buffer) }.map_err(Error::vulkan("vkEndCommandBuffer"))
++    }
+ }
+ 
+ /// The device's idle recorders.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e3062341d..6abd4e5f4 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -361,6 +361,12 @@ pub(crate) struct DeferredRendering {
+ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: DeferredRendering) {
+     let core = Arc::clone(building.device.core());
+     let device = &core.device;
++    let prof_on = building.cpu_prof.enabled;
++    let (prof_t0, prof_inner0) = if prof_on {
++        (crate::cpu_prof::now_ns(), building.cpu_prof.total_tu_ns())
++    } else {
++        (0, 0)
++    };
+     let later = [memory_barrier(Reach::Commands)];
+     let back: Vec<vk::ImageMemoryBarrier2> = (deferred.pass.targets())
+         .filter(|t| t.moves())
+@@ -388,8 +394,19 @@ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Defer
+     }
+     // SAFETY: `deferred.command` is inside `deferred.pass`'s open dynamic rendering scope with no
+     // active visibility queries, resolves, or feedback-loop layout moves.
+-    unsafe {
+-        device.cmd_end_rendering(deferred.command);
++    if prof_on {
++        let t0 = crate::cpu_prof::now_ns();
++        unsafe {
++            device.cmd_end_rendering(deferred.command);
++        }
++        building.cpu_prof.tu_end_rendering_ns = building
++            .cpu_prof
++            .tu_end_rendering_ns
++            .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++    } else {
++        unsafe {
++            device.cmd_end_rendering(deferred.command);
++        }
+     }
+     if core.counters.phase1 {
+         core.counters.call_turnip_pass_tag(None);
+@@ -399,16 +416,38 @@ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Defer
+     } else {
+         // SAFETY: `deferred.command` records outside any rendering; each moving target is in its
+         // pass rendering layout and transitions back to its home layout.
+-        unsafe {
+-            device.cmd_pipeline_barrier2(
+-                deferred.command,
+-                &vk::DependencyInfo::default()
+-                    .memory_barriers(&later)
+-                    .image_memory_barriers(&back),
+-            );
++        if prof_on {
++            let t0 = crate::cpu_prof::now_ns();
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    deferred.command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&later)
++                        .image_memory_barriers(&back),
++                );
++            }
++            building.cpu_prof.tu_barrier_ns = building
++                .cpu_prof
++                .tu_barrier_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++            building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
++        } else {
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    deferred.command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&later)
++                        .image_memory_barriers(&back),
++                );
++            }
+         }
+         building.count(Metric::Barriers);
+     }
++    if prof_on {
++        let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++        let inner = building.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
++        crate::cpu_prof::CpuProfAcc::add_exclusive(&mut building.cpu_prof.m2v_pass_end_ns, elapsed, inner);
++    }
+     core.counters.note_pf_deferred_flush();
+ }
+ 
+@@ -780,6 +819,10 @@ impl Facts {
+ struct AttachmentReads {
+     /// Through the feedback loop: a texture reaches an attachment's level and layer.
+     reads: bool,
++    /// True when a looped attachment is sampled via a texture slot NOT proven own-pixel
++    /// (`draws.own_pixel`). `BY_REGION` only guarantees framebuffer-local ordering, so
++    /// cross-pixel sampled feedback must use a full `ordered()` barrier instead of `ordered_in_pass()`.
++    cross_pixel_reads: bool,
+     /// The images the draw moves to the feedback layout first.
+     moves: Vec<Move>,
+     /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
+@@ -1266,6 +1309,27 @@ fn begin(
+     building: &mut Building,
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
++) -> Result<BeganRender, Error> {
++    let prof_on = building.cpu_prof.enabled;
++    let (prof_t0, prof_inner0) = if prof_on {
++        building.cpu_prof.passes = building.cpu_prof.passes.saturating_add(1);
++        (crate::cpu_prof::now_ns(), building.cpu_prof.total_tu_ns())
++    } else {
++        (0, 0)
++    };
++    let result = begin_inner(building, core, descriptor);
++    if prof_on {
++        let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++        let inner = building.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
++        crate::cpu_prof::CpuProfAcc::add_exclusive(&mut building.cpu_prof.m2v_pass_begin_ns, elapsed, inner);
++    }
++    result
++}
++
++fn begin_inner(
++    building: &mut Building,
++    core: &Arc<Core>,
++    descriptor: &RenderPassDescriptor,
+ ) -> Result<BeganRender, Error> {
+     let pass = Pass::check(core, descriptor)?;
+     if descriptor
+@@ -1437,13 +1501,30 @@ fn begin(
+         // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+         // texture until it retires; each attachment is in its home layout between commands,
+         // which the barrier moves to the layout the pass names.
+-        unsafe {
+-            device.cmd_pipeline_barrier2(
+-                command,
+-                &vk::DependencyInfo::default()
+-                    .memory_barriers(&earlier)
+-                    .image_memory_barriers(&away),
+-            );
++        if building.cpu_prof.enabled {
++            let t0 = crate::cpu_prof::now_ns();
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&earlier)
++                        .image_memory_barriers(&away),
++                );
++            }
++            building.cpu_prof.tu_barrier_ns = building
++                .cpu_prof
++                .tu_barrier_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++            building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
++        } else {
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&earlier)
++                        .image_memory_barriers(&away),
++                );
++            }
+         }
+         building.count(Metric::Barriers);
+     }
+@@ -1455,7 +1536,7 @@ fn begin(
+     } else {
+         // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+         // texture until it retires; each attachment is in the layout the pass names.
+-        unsafe { pass.begin(device, command, false) };
++        unsafe { pass.begin_timed(device, command, false, &mut building.cpu_prof) };
+         true
+     };
+     Ok(BeganRender {
+@@ -2338,7 +2419,11 @@ impl RenderCommandEncoder {
+             // SAFETY: `self.command` records outside any render pass and keeps each attachment's
+             // texture until it retires; every attachment is already in its current `t.layout`
+             // (including any draw-#0 feedback layout transition).
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            if let Some(building) = self.building.as_mut() {
++                unsafe { self.pass.begin_timed(&self.core.device, self.command, false, &mut building.cpu_prof) };
++            } else {
++                unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            }
+             self.rendering_open = true;
+         }
+     }
+@@ -2346,8 +2431,16 @@ impl RenderCommandEncoder {
+     /// Whether a feedback-read memory barrier (`found.reads && self.owed`) can execute in-pass
+     /// via `VK_KHR_dynamic_rendering_local_read` (`BY_REGION` framebuffer-space barrier) instead
+     /// of ending and restarting dynamic rendering.
+-    fn can_order_in_pass(&self) -> bool {
+-        self.core.fb_inpass && !self.wrote && !self.moved.is_empty() && self.rendering_open
++    ///
++    /// Hardened against cross-pixel sampled feedback (`!cross_pixel_reads`): `BY_REGION` only
++    /// guarantees framebuffer-local (same-pixel) visibility, so cross-pixel texture sampling of an
++    /// active render target falls back to a full `ordered()` render-pass barrier.
++    fn can_order_in_pass(&self, cross_pixel_reads: bool) -> bool {
++        self.core.fb_inpass
++            && !self.wrote
++            && !self.moved.is_empty()
++            && self.rendering_open
++            && !cross_pixel_reads
+     }
+ 
+     /// In-pass framebuffer-space barrier for consecutive feedback reads on attachments already in
+@@ -2383,11 +2476,27 @@ impl RenderCommandEncoder {
+         // SAFETY: `self.command` is inside open dynamic rendering with
+         // `VK_KHR_dynamic_rendering_local_read` enabled; all stages are framebuffer-space with
+         // `VK_DEPENDENCY_BY_REGION_BIT` and active color attachments are already in feedback layout.
+-        unsafe {
+-            self.core.device.cmd_pipeline_barrier2(self.command, &dep);
+-        }
+         if let Some(building) = self.building.as_mut() {
++            if building.cpu_prof.enabled {
++                let t0 = crate::cpu_prof::now_ns();
++                unsafe {
++                    self.core.device.cmd_pipeline_barrier2(self.command, &dep);
++                }
++                building.cpu_prof.tu_barrier_ns = building
++                    .cpu_prof
++                    .tu_barrier_ns
++                    .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++                building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
++            } else {
++                unsafe {
++                    self.core.device.cmd_pipeline_barrier2(self.command, &dep);
++                }
++            }
+             building.count(Metric::Barriers);
++        } else {
++            unsafe {
++                self.core.device.cmd_pipeline_barrier2(self.command, &dep);
++            }
+         }
+         self.core.counters.note_fb_inpass_barrier();
+         Ok(())
+@@ -3032,6 +3141,30 @@ impl RenderCommandEncoder {
+         (topology, restart): (vk::PrimitiveTopology, bool),
+         call: Call<'_>,
+         instances: Option<[u32; 2]>,
++    ) -> Result<(), Error> {
++        let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
++        let (prof_t0, prof_inner0) = if prof_on {
++            let b = self.building.as_ref().unwrap();
++            (crate::cpu_prof::now_ns(), b.cpu_prof.total_draw_inner_ns())
++        } else {
++            (0, 0)
++        };
++        let res = self.draw_inner((topology, restart), call, instances);
++        if prof_on {
++            if let Some(b) = self.building.as_mut() {
++                let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++                let inner = b.cpu_prof.total_draw_inner_ns().saturating_sub(prof_inner0);
++                crate::cpu_prof::CpuProfAcc::add_exclusive(&mut b.cpu_prof.m2v_state_desc_ns, elapsed, inner);
++            }
++        }
++        res
++    }
++
++    fn draw_inner(
++        &mut self,
++        (topology, restart): (vk::PrimitiveTopology, bool),
++        call: Call<'_>,
++        instances: Option<[u32; 2]>,
+     ) -> Result<(), Error> {
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+@@ -3402,12 +3535,15 @@ impl RenderCommandEncoder {
+             .feedback_loop_dynamic
+             .and_then(|_| building.feedback_loop_needed(desired_feedback));
+         self.ensure_rendering_open();
++        let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
++        let bind_t0 = if prof_on { crate::cpu_prof::now_ns() } else { 0 };
+         let core = &*self.core;
+         let command = self.command;
+         // SAFETY: the command buffer is inside the pass's rendering, which the pipeline renders
+         // into (its formats are the attachments'), and keeps the pipeline state, every bound
+         // resource and set 1 until it retires; the layout and set 1 are the device's, set 1 of
+         // that layout and update-after-bind.
++        let mut set_calls = 0u64;
+         unsafe {
+             if first {
+                 core.device.cmd_bind_descriptor_sets(
+@@ -3418,21 +3554,25 @@ impl RenderCommandEncoder {
+                     &[core.arrays.set()],
+                     &[],
+                 );
++                set_calls += 1;
+             }
+             if bind {
+                 core.device
+                     .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
++                set_calls += 1;
+                 // A discarding pipeline's one dynamic state of its own, which a bind of any other
+                 // pipeline leaves undefined.
+                 if discards {
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
++                    set_calls += 1;
+                 }
+             }
+-            self.record_state(topology, restart, hidden);
++            set_calls += self.record_state(topology, restart, hidden);
+             if let (Some(set_fb), Some(aspects)) = (self.core.feedback_loop_dynamic, emit_feedback) {
+                 // SAFETY: `command` is recording with a pipeline declaring
+                 // `VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT`; `aspects` is empty or COLOR.
+                 set_fb(command, aspects);
++                set_calls += 1;
+             }
+             // A mode's query begins at its first draw, after what that draw ended the rendering
+             // to record first: the command buffer is inside the pass's rendering, and keeps the
+@@ -3453,11 +3593,26 @@ impl RenderCommandEncoder {
+             for &(binding, buffer, offset) in &self.facts.vertex {
+                 if building.vertex_needed(binding, buffer, offset) {
+                     device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
++                    set_calls += 1;
+                 }
+             }
+             if push {
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &self.push);
++                set_calls += 1;
+             }
++        }
++        let draw_t0 = if prof_on {
++            let now = crate::cpu_prof::now_ns();
++            building.cpu_prof.tu_bind_set_ns = building
++                .cpu_prof
++                .tu_bind_set_ns
++                .saturating_add(now.saturating_sub(bind_t0));
++            building.cpu_prof.vk_set_calls = building.cpu_prof.vk_set_calls.saturating_add(set_calls);
++            now
++        } else {
++            0
++        };
++        unsafe {
+             match (call, index) {
+                 (
+                     Call::Indexed {
+@@ -3581,6 +3736,14 @@ impl RenderCommandEncoder {
+                 (Call::Indexed { .. }, None) => {}
+             }
+         }
++        if prof_on {
++            let now = crate::cpu_prof::now_ns();
++            building.cpu_prof.tu_draw_ns = building
++                .cpu_prof
++                .tu_draw_ns
++                .saturating_add(now.saturating_sub(draw_t0));
++            building.cpu_prof.draws = building.cpu_prof.draws.saturating_add(1);
++        }
+         // An execution holds its records, layout and region until the command buffer retires,
+         // and leaves the push bytes undefined (and the index buffer, which every indexed draw
+         // binds again).
+@@ -3820,6 +3983,7 @@ impl RenderCommandEncoder {
+         let tables = &self.tables;
+         let mut found = AttachmentReads {
+             reads: false,
++            cross_pixel_reads: false,
+             moves: Vec::new(),
+             shadow_reads: Vec::new(),
+             shadow_slots: Vec::new(),
+@@ -3869,7 +4033,13 @@ impl RenderCommandEncoder {
+                 found.shadow_slots.push((table, slot));
+                 continue;
+             }
+-            found.reads |= reaches;
++            if reaches {
++                found.reads = true;
++                let own_px = table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok();
++                if !own_px {
++                    found.cross_pixel_reads = true;
++                }
++            }
+             if !moved {
+                 found.moves.push(Move {
+                     moved: Moved {
+@@ -3962,6 +4132,31 @@ impl RenderCommandEncoder {
+         index: [Option<&Buffer>; 2],
+         overs: bool,
+         commands: bool,
++    ) -> Result<(), Error> {
++        let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
++        let (prof_t0, prof_inner0) = if prof_on {
++            let b = self.building.as_ref().unwrap();
++            (crate::cpu_prof::now_ns(), b.cpu_prof.total_tu_ns())
++        } else {
++            (0, 0)
++        };
++        let res = self.draw_reaches_inner(reads, index, overs, commands);
++        if prof_on {
++            if let Some(b) = self.building.as_mut() {
++                let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++                let inner = b.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
++                crate::cpu_prof::CpuProfAcc::add_exclusive(&mut b.cpu_prof.m2v_barrier_plan_ns, elapsed, inner);
++            }
++        }
++        res
++    }
++
++    fn draw_reaches_inner(
++        &mut self,
++        reads: Option<AttachmentReads>,
++        index: [Option<&Buffer>; 2],
++        overs: bool,
++        commands: bool,
+     ) -> Result<(), Error> {
+         if self.results.counting() && self.ends_rendering(reads.as_ref(), index, overs) {
+             return Err(self.interrupt_refused());
+@@ -3971,9 +4166,12 @@ impl RenderCommandEncoder {
+                 if !found.moves.is_empty() {
+                     self.feedback_moves(found.moves)?;
+                 } else if found.reads && self.owed {
+-                    if self.can_order_in_pass() {
++                    if self.can_order_in_pass(found.cross_pixel_reads) {
+                         self.ordered_in_pass()?;
+                     } else {
++                        if found.cross_pixel_reads && self.can_order_in_pass(false) {
++                            self.core.counters.note_fb_inpass_cross_pixel_fallback();
++                        }
+                         self.ordered()?;
+                     }
+                 }
+@@ -4127,7 +4325,7 @@ impl RenderCommandEncoder {
+                     .find(|s| s.hazard == hazard)
+                     .map_or_else(|| Held::default().holds(areas), |s| s.held.holds(areas))
+             };
+-            let ordered_ends = found.reads && self.owed && !self.can_order_in_pass();
++            let ordered_ends = found.reads && self.owed && !self.can_order_in_pass(found.cross_pixel_reads);
+             if !found.moves.is_empty()
+                 || ordered_ends
+                 || !found.shadow_reads.iter().all(held)
+@@ -4180,11 +4378,12 @@ impl RenderCommandEncoder {
+         topology: vk::PrimitiveTopology,
+         restart: bool,
+         hidden: bool,
+-    ) {
++    ) -> u64 {
+         let device = &self.core.device;
+         let command = self.command;
+         let dirty = self.dirty;
+         self.dirty = 0;
++        let mut calls = 0u64;
+         let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+         // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
+         unsafe {
+@@ -4195,7 +4394,7 @@ impl RenderCommandEncoder {
+                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+                     *at = vk_viewport(viewport);
+                 }
+-                device.cmd_set_viewport_with_count(command, &viewports[..count]);
++                { device.cmd_set_viewport_with_count(command, &viewports[..count]); calls += 1; }
+             }
+             if dirty & VIEWPORT != 0 || hidden != self.hidden {
+                 let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
+@@ -4204,7 +4403,7 @@ impl RenderCommandEncoder {
+                         *scissor = rect(self.drawn_through(at));
+                     }
+                 }
+-                device.cmd_set_scissor_with_count(command, &scissors[..count]);
++                { device.cmd_set_scissor_with_count(command, &scissors[..count]); calls += 1; }
+                 self.hidden = hidden;
+             }
+             if dirty & CULL != 0 {
+@@ -4213,14 +4412,14 @@ impl RenderCommandEncoder {
+                     CullMode::Front => vk::CullModeFlags::FRONT,
+                     CullMode::Back => vk::CullModeFlags::BACK,
+                 };
+-                device.cmd_set_cull_mode(command, mode);
++                { device.cmd_set_cull_mode(command, mode); calls += 1; }
+             }
+             if dirty & FRONT != 0 {
+                 let face = match self.winding {
+                     Winding::Clockwise => vk::FrontFace::CLOCKWISE,
+                     Winding::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
+                 };
+-                device.cmd_set_front_face(command, face);
++                { device.cmd_set_front_face(command, face); calls += 1; }
+             }
+             // Of the tests, the fields that differ from the ones last recorded; every field
+             // before the first draw. A draw whose tests are not dirty copies none of them.
+@@ -4228,38 +4427,38 @@ impl RenderCommandEncoder {
+                 let (t, was) = (self.tests, self.recorded);
+                 if dirty & DEPTH != 0 {
+                     if was.is_none_or(|w| w.depth_test != t.depth_test) {
+-                        device.cmd_set_depth_test_enable(command, t.depth_test);
++                        { device.cmd_set_depth_test_enable(command, t.depth_test); calls += 1; }
+                     }
+                     if was.is_none_or(|w| w.depth_write != t.depth_write) {
+-                        device.cmd_set_depth_write_enable(command, t.depth_write);
++                        { device.cmd_set_depth_write_enable(command, t.depth_write); calls += 1; }
+                     }
+                     if was.is_none_or(|w| w.depth_compare != t.depth_compare) {
+-                        device.cmd_set_depth_compare_op(command, t.depth_compare);
++                        { device.cmd_set_depth_compare_op(command, t.depth_compare); calls += 1; }
+                     }
+                 }
+                 if dirty & STENCIL != 0 {
+                     if was.is_none_or(|w| w.stencil != t.stencil) {
+-                        device.cmd_set_stencil_test_enable(command, t.stencil);
++                        { device.cmd_set_stencil_test_enable(command, t.stencil); calls += 1; }
+                     }
+                     for (at, face) in both.iter().enumerate() {
+                         let f = &t.faces[at];
+                         let old = was.map(|w| w.faces[at]);
+                         let ops = |f: &Face| (f.fail, f.pass, f.depth_fail, f.compare);
+                         if old.is_none_or(|o| ops(&o) != ops(f)) {
+-                            device.cmd_set_stencil_op(
++                            { device.cmd_set_stencil_op(
+                                 command,
+                                 *face,
+                                 f.fail,
+                                 f.pass,
+                                 f.depth_fail,
+                                 f.compare,
+-                            );
++                            ); calls += 1; }
+                         }
+                         if old.is_none_or(|o| o.compare_mask != f.compare_mask) {
+-                            device.cmd_set_stencil_compare_mask(command, *face, f.compare_mask);
++                            { device.cmd_set_stencil_compare_mask(command, *face, f.compare_mask); calls += 1; }
+                         }
+                         if old.is_none_or(|o| o.write_mask != f.write_mask) {
+-                            device.cmd_set_stencil_write_mask(command, *face, f.write_mask);
++                            { device.cmd_set_stencil_write_mask(command, *face, f.write_mask); calls += 1; }
+                         }
+                     }
+                 }
+@@ -4267,11 +4466,11 @@ impl RenderCommandEncoder {
+             }
+             if dirty & REFERENCE != 0 {
+                 for (face, reference) in both.iter().zip(self.stencil_reference) {
+-                    device.cmd_set_stencil_reference(command, *face, reference);
++                    { device.cmd_set_stencil_reference(command, *face, reference); calls += 1; }
+                 }
+             }
+             if dirty & BLEND != 0 {
+-                device.cmd_set_blend_constants(command, &self.blend_color);
++                { device.cmd_set_blend_constants(command, &self.blend_color); calls += 1; }
+             }
+             // Metal biases triangles alone, where the bias or the slope scale is not zero.
+             let [constant, slope, clamp] = self.depth_bias;
+@@ -4283,18 +4482,19 @@ impl RenderCommandEncoder {
+             );
+             let biased = triangles && (constant != 0.0 || slope != 0.0);
+             if dirty & BIAS != 0 {
+-                device.cmd_set_depth_bias(command, constant, clamp, slope);
++                { device.cmd_set_depth_bias(command, constant, clamp, slope); calls += 1; }
+             }
+             if dirty & BIAS != 0 || biased != self.biased {
+-                device.cmd_set_depth_bias_enable(command, biased);
++                { device.cmd_set_depth_bias_enable(command, biased); calls += 1; }
+                 self.biased = biased;
+             }
+             if self.topology != Some((topology, restart)) {
+-                device.cmd_set_primitive_topology(command, topology);
+-                device.cmd_set_primitive_restart_enable(command, restart);
++                { device.cmd_set_primitive_topology(command, topology); calls += 1; }
++                { device.cmd_set_primitive_restart_enable(command, restart); calls += 1; }
+                 self.topology = Some((topology, restart));
+             }
+         }
++        calls
+     }
+ 
+     /// The pixels a draw covers through viewport `at`, per axis `[first, end)`: its scissor
+@@ -4379,7 +4579,16 @@ impl RenderCommandEncoder {
+         }
+         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
+         // into while the encoder holds it.
+-        unsafe { core.device.cmd_end_rendering(self.command) };
++        if building.cpu_prof.enabled {
++            let t0 = crate::cpu_prof::now_ns();
++            unsafe { core.device.cmd_end_rendering(self.command) };
++            building.cpu_prof.tu_end_rendering_ns = building
++                .cpu_prof
++                .tu_end_rendering_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++        } else {
++            unsafe { core.device.cmd_end_rendering(self.command) };
++        }
+         if core.counters.phase1 {
+             core.counters.call_turnip_pass_tag(None);
+             core.counters.note_rendering_interrupt();
+@@ -4394,7 +4603,7 @@ impl RenderCommandEncoder {
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
+         // and what `record` recorded orders itself after the rendering and before the next by
+         // barriers of its own.
+-        unsafe { self.pass.begin(&core.device, self.command, true) };
++        unsafe { self.pass.begin_timed(&core.device, self.command, true, &mut building.cpu_prof) };
+         self.wrote = false;
+         recorded
+     }
+@@ -4406,6 +4615,13 @@ impl RenderCommandEncoder {
+     }
+ 
+     fn end(&mut self) {
++        let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
++        let (prof_t0, prof_inner0) = if prof_on {
++            let b = self.building.as_ref().unwrap();
++            (crate::cpu_prof::now_ns(), b.cpu_prof.total_tu_ns())
++        } else {
++            (0, 0)
++        };
+         if self.building.is_some() {
+             self.ensure_rendering_open();
+         }
+@@ -4499,6 +4715,11 @@ impl RenderCommandEncoder {
+                     obs_fusible,
+                 });
+                 core.counters.note_pf_deferred_park();
++                if prof_on {
++                    let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++                    let inner = building.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
++                    crate::cpu_prof::CpuProfAcc::add_exclusive(&mut building.cpu_prof.m2v_pass_end_ns, elapsed, inner);
++                }
+                 self.command_buffer.close_encoder(building);
+                 return;
+             }
+@@ -4545,9 +4766,19 @@ impl RenderCommandEncoder {
+         }
+         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
+         // into while the encoder holds it, and keeps the query's pool until it retires.
+-        unsafe {
+-            self.results.end(device, self.command);
+-            device.cmd_end_rendering(self.command);
++        if prof_on {
++            unsafe { self.results.end(device, self.command); }
++            let t0 = crate::cpu_prof::now_ns();
++            unsafe { device.cmd_end_rendering(self.command); }
++            building.cpu_prof.tu_end_rendering_ns = building
++                .cpu_prof
++                .tu_end_rendering_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++        } else {
++            unsafe {
++                self.results.end(device, self.command);
++                device.cmd_end_rendering(self.command);
++            }
+         }
+         if core.counters.phase1 {
+             core.counters.call_turnip_pass_tag(None);
+@@ -4565,16 +4796,38 @@ impl RenderCommandEncoder {
+         } else {
+             // SAFETY: the command buffer records outside any rendering; each attachment the
+             // barrier moves is in the layout the pass rendered it in.
+-            unsafe {
+-                device.cmd_pipeline_barrier2(
+-                    self.command,
+-                    &vk::DependencyInfo::default()
+-                        .memory_barriers(&later)
+-                        .image_memory_barriers(&back),
+-                );
++            if prof_on {
++                let t0 = crate::cpu_prof::now_ns();
++                unsafe {
++                    device.cmd_pipeline_barrier2(
++                        self.command,
++                        &vk::DependencyInfo::default()
++                            .memory_barriers(&later)
++                            .image_memory_barriers(&back),
++                    );
++                }
++                building.cpu_prof.tu_barrier_ns = building
++                    .cpu_prof
++                    .tu_barrier_ns
++                    .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++                building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
++            } else {
++                unsafe {
++                    device.cmd_pipeline_barrier2(
++                        self.command,
++                        &vk::DependencyInfo::default()
++                            .memory_barriers(&later)
++                            .image_memory_barriers(&back),
++                    );
++                }
+             }
+             building.count(Metric::Barriers);
+         }
++        if prof_on {
++            let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
++            let inner = building.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
++            crate::cpu_prof::CpuProfAcc::add_exclusive(&mut building.cpu_prof.m2v_pass_end_ns, elapsed, inner);
++        }
+         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
+         // texture's pitch, after the barrier that moved the image home; the barrier that orders
+         // the copy before later commands, and their reads of the bytes through the texture's
+@@ -5173,7 +5426,7 @@ mod opt_pf_tests {
+             ]
+         );
+         let snap = sim.counters.phase1_pf_exec_snapshot();
+-        assert_eq!(snap, [1, 2, 3, 1, 3, 4, 0, 0, 0]);
++        assert_eq!(snap, [1, 2, 3, 1, 3, 4, 0, 0, 0, 0]);
+     }
+ 
+     #[test]
+@@ -5210,7 +5463,7 @@ mod opt_pf_tests {
+         let ends = sim.ops.iter().filter(|op| matches!(op, VkOp::EndRendering)).count();
+         assert_eq!(begins, 2);
+         assert_eq!(ends, 2);
+-        assert_eq!(sim.counters.phase1_pf_exec_snapshot(), [1, 0, 0, 0, 0, 0, 0, 0, 0]);
++        assert_eq!(sim.counters.phase1_pf_exec_snapshot(), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+     }
+ 
+     #[test]
+@@ -5422,11 +5675,15 @@ mod opt_fb_inpass_tests {
+             }
+         }
+ 
+-        fn can_order_in_pass(&self) -> bool {
+-            self.fb_inpass && !self.wrote && self.moved && self.rendering_open
++        fn can_order_in_pass(&self, cross_pixel: bool) -> bool {
++            self.fb_inpass && !self.wrote && self.moved && self.rendering_open && !cross_pixel
+         }
+ 
+         fn draw(&mut self, id: u32, reads_att: bool, writes_external: bool) {
++            self.draw_ex(id, reads_att, false, writes_external);
++        }
++
++        fn draw_ex(&mut self, id: u32, reads_att: bool, cross_pixel: bool, writes_external: bool) {
+             if reads_att {
+                 if !self.moved {
+                     self.moved = true;
+@@ -5440,11 +5697,14 @@ mod opt_fb_inpass_tests {
+                         self.ops.push(FbOp::BeginRendering { load: LoadAction::Load });
+                     }
+                 } else if self.owed {
+-                    if self.can_order_in_pass() {
++                    if self.can_order_in_pass(cross_pixel) {
+                         (self.drew, self.owed) = (false, false);
+                         self.counters.note_fb_inpass_barrier();
+                         self.ops.push(FbOp::InPassBarrier);
+                     } else {
++                        if cross_pixel && self.can_order_in_pass(false) {
++                            self.counters.note_fb_inpass_cross_pixel_fallback();
++                        }
+                         (self.drew, self.owed) = (false, false);
+                         self.ops.push(FbOp::EndRendering);
+                         self.ops.push(FbOp::FullInterruptBarrier);
+@@ -5470,7 +5730,7 @@ mod opt_fb_inpass_tests {
+             self.owed |= self.drew && self.moved;
+         }
+ 
+-        fn end(mut self) -> (Vec<FbOp>, [u64; 9]) {
++        fn end(mut self) -> (Vec<FbOp>, [u64; 10]) {
+             self.ensure_open();
+             self.ops.push(FbOp::EndRendering);
+             let snap = self.counters.phase1_pf_exec_snapshot();
+@@ -5542,6 +5802,23 @@ mod opt_fb_inpass_tests {
+         assert_eq!(snap[8], 1);
+     }
+ 
++    #[test]
++    fn cross_pixel_sampled_feedback_falls_back_to_full_interrupt() {
++        let mut on = SimFbEncoder::new(true, LoadAction::Clear);
++        on.draw_ex(1, true, false, false);
++        on.memory_barrier();
++        on.draw_ex(2, true, false, false);
++        on.memory_barrier();
++        on.draw_ex(3, true, true, false);
++        let (ops, snap) = on.end();
++        assert_eq!(snap[6], 1);
++        assert_eq!(snap[7], 1);
++        assert_eq!(snap[8], 1);
++        assert_eq!(snap[9], 1);
++        assert!(ops.contains(&FbOp::InPassBarrier));
++        assert!(ops.contains(&FbOp::FullInterruptBarrier));
++    }
++
+     #[test]
+     fn empty_clear_encoder_still_executes_begin_and_end_rendering() {
+         let on = SimFbEncoder::new(true, LoadAction::Clear);
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f82203eac..4b8cb4fab 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2812,20 +2812,36 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                 core.counters.count(Metric::SubmissionsDuringFrees);
+             }
+             let began = times::host_time();
++            let cpu_prof = core.counters.cpu_prof;
++            let cpu_began = if cpu_prof { crate::cpu_prof::thread_cpu_ns() } else { 0 };
++            let prof_seq = if core.counters.phase1 || cpu_prof {
++                let seq = core.counters.next_submit_seq();
++                if core.counters.phase1 {
++                    core.counters.call_turnip_submit_seq(seq);
++                }
++                seq
++            } else {
++                0
++            };
+             // SAFETY: every command buffer is executable and in no other pending submission;
+             // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+             // raises its semaphore;
+             // the queue is held.
+-            if core.counters.phase1 {
+-                let seq = core.counters.next_submit_seq();
+-                core.counters.call_turnip_submit_seq(seq);
+-            }
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
+             if core.counters.phase1 {
+                 core.counters.call_turnip_submit_seq(0);
+             }
+             let nanos = times::host_time().saturating_sub(began);
++            if cpu_prof {
++                let submit_cpu = crate::cpu_prof::thread_cpu_ns().saturating_sub(cpu_began);
++                let end_us = crate::cpu_prof::now_ns() / 1000;
++                for (cb, _, err) in &finished {
++                    if err.is_none() {
++                        cb.note_cpu_prof_submit(prof_seq, nanos, end_us, submit_cpu);
++                    }
++                }
++            }
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+                 if !call.entered_in_free() {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 17baee510..3515c752a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -365,6 +365,8 @@ struct Named {
+     form: Form,
+     /// INV-IM sub-cause & attribution metadata when `form == Form::Copied(OverCause::ImageMemory)`.
+     im_meta: Option<crate::obs3::ImCopyMeta>,
++    /// M4.6 `phase1-im-detail=1` attribution metadata across all `OverCause` variants.
++    ic3_meta: Option<crate::obs3::Ic3CopyMeta>,
+ }
+ 
+ impl Named {
+@@ -1622,6 +1624,7 @@ impl Device {
+                     places: places.to_vec(),
+                     form: Form::Managed,
+                     im_meta: None,
++                    ic3_meta: None,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+@@ -1641,6 +1644,7 @@ impl Device {
+                         Err(cause) => Form::Copied(cause),
+                     },
+                     im_meta: None,
++                    ic3_meta: None,
+                 };
+                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+             }
+@@ -1735,19 +1739,21 @@ impl Device {
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back.
+         match (&made, &mut named) {
+-            (Err(Unmade::Unfit(cause)), Some(named)) => {
++            (Err(Unmade::Unfit(cause, ic3_info)), Some(named)) => {
+                 named.form = Form::Copied(*cause);
+                 named.im_meta = None;
++                named.ic3_meta = ic3_info.map(|ci| core.counters.record_ic3_create(ci));
+                 (first, home) = (vk::ImageLayout::UNDEFINED, plan.home());
+                 block = None;
+                 acquired = None;
+                 // SAFETY: as above.
+                 made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
+             }
+-            (Err(Unmade::UnfitIm(info)), Some(named)) => {
++            (Err(Unmade::UnfitIm(info, ic3_info)), Some(named)) => {
+                 let meta = core.counters.record_im_create(*info);
+                 named.form = Form::Copied(OverCause::ImageMemory);
+                 named.im_meta = Some(meta);
++                named.ic3_meta = ic3_info.map(|ci| core.counters.record_ic3_create(ci));
+                 (first, home) = (vk::ImageLayout::UNDEFINED, plan.home());
+                 block = None;
+                 acquired = None;
+@@ -3540,9 +3546,9 @@ type Objects = (
+ enum Unmade {
+     /// The device's linear image of a texture over a buffer does not lie in the buffer's memory
+     /// as the texture's bytes do ([`Bind::InPlace`]): the cause its copies count under.
+-    Unfit(OverCause),
++    Unfit(OverCause, Option<crate::obs3::Ic3DiagInfo>),
+     /// `OverCause::ImageMemory` with INV-IM sub-cause & layout diagnostics.
+-    UnfitIm(crate::obs3::ImDiagInfo),
++    UnfitIm(crate::obs3::ImDiagInfo, Option<crate::obs3::Ic3DiagInfo>),
+     Failed(Error),
+ }
+ 
+@@ -3558,7 +3564,7 @@ impl Unmade {
+     fn error(self, d: &TextureDescriptor) -> Error {
+         match self {
+             Unmade::Failed(error) => error,
+-            Unmade::Unfit(_) | Unmade::UnfitIm(_) => Error::Unsupported(Gap::TextureOverBuffer {
++            Unmade::Unfit(_, _) | Unmade::UnfitIm(_, _) => Error::Unsupported(Gap::TextureOverBuffer {
+                 pixel_format: d.pixel_format,
+             }),
+         }
+@@ -3750,7 +3756,23 @@ impl Made {
+                 ..
+             } => {
+                 if !in_place_pitch_fits(bytes_per_row, explicit_modifier) {
+-                    return Err(Unmade::Unfit(OverCause::Pitch));
++                    let ic3_info = core.counters.phase1_im_detail.then(|| crate::obs3::Ic3DiagInfo {
++                        cause: 0,
++                        explicit_modifier,
++                        imported: handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
++                        stage: 1,
++                        width: d.width,
++                        height: d.height,
++                        layout_offset: 0,
++                        bytes_per_row,
++                        row_pitch: 0,
++                        plane_len: u64::from(d.height) * bytes_per_row,
++                        layout_size: 0,
++                        req_size: 0,
++                        vk_format: plan.format,
++                        usage: d.usage,
++                    });
++                    return Err(Unmade::Unfit(OverCause::Pitch, ic3_info));
+                 }
+                 let info = info
+                     .tiling(if explicit_modifier {
+@@ -3782,7 +3804,42 @@ impl Made {
+         let image = match unsafe { device.create_image(&info, None) } {
+             Ok(image) => image,
+             Err(result) => match in_place_create_error(result, explicit_modifier) {
+-                Some(cause) => return Err(Unmade::Unfit(cause)),
++                Some(cause) => {
++                    let ic3_info = core.counters.phase1_im_detail.then(|| {
++                        let (imported, bpr, reach_len) = match bind {
++                            Bind::InPlace { handle, bytes_per_row, reach, at, block_len, .. } => (
++                                handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
++                                bytes_per_row,
++                                reach.unwrap_or(block_len.saturating_sub(at)),
++                            ),
++                            _ => (false, 0, 0),
++                        };
++                        let cause_id = match cause {
++                            OverCause::Pitch => 0u8,
++                            OverCause::RenderReach => 1u8,
++                            OverCause::Alignment => 2u8,
++                            OverCause::ImageMemory => 3u8,
++                            _ => 4u8,
++                        };
++                        crate::obs3::Ic3DiagInfo {
++                            cause: cause_id,
++                            explicit_modifier,
++                            imported,
++                            stage: 2,
++                            width: d.width,
++                            height: d.height,
++                            layout_offset: 0,
++                            bytes_per_row: bpr,
++                            row_pitch: 0,
++                            plane_len: reach_len,
++                            layout_size: 0,
++                            req_size: 0,
++                            vk_format: plan.format,
++                            usage: d.usage,
++                        }
++                    });
++                    return Err(Unmade::Unfit(cause, ic3_info));
++                }
+                 None => return Err(Error::vulkan("vkCreateImage")(result).into()),
+             },
+         };
+@@ -3850,6 +3907,32 @@ impl Made {
+                 None
+             };
+             if let Some(cause) = unfit {
++                let imported = handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
++                let ic3_info = core.counters.phase1_im_detail.then(|| {
++                    let cause_id = match cause {
++                        OverCause::Pitch => 0u8,
++                        OverCause::RenderReach => 1u8,
++                        OverCause::Alignment => 2u8,
++                        OverCause::ImageMemory => 3u8,
++                        _ => 4u8,
++                    };
++                    crate::obs3::Ic3DiagInfo {
++                        cause: cause_id,
++                        explicit_modifier,
++                        imported,
++                        stage: 0,
++                        width: d.width,
++                        height: d.height,
++                        layout_offset: layout.offset,
++                        bytes_per_row,
++                        row_pitch: layout.row_pitch,
++                        plane_len: reach.unwrap_or(block_len.saturating_sub(at)),
++                        layout_size: layout.size,
++                        req_size: requirements.size,
++                        vk_format: plan.format,
++                        usage: d.usage,
++                    }
++                });
+                 if cause == OverCause::ImageMemory {
+                     let subcause = crate::obs3::classify_im_subcause(
+                         req_dedicated,
+@@ -3861,24 +3944,26 @@ impl Made {
+                         layout.size,
+                         requirements.size,
+                     );
+-                    let imported = handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+-                    return Err(Unmade::UnfitIm(crate::obs3::ImDiagInfo {
+-                        subcause,
+-                        explicit_modifier,
+-                        imported,
+-                        width: d.width,
+-                        height: d.height,
+-                        bytes_per_row,
+-                        at,
+-                        block_len,
+-                        layout_size: layout.size,
+-                        req_size: requirements.size,
+-                        alignment: requirements.alignment,
+-                        vk_format: plan.format,
+-                        usage: d.usage,
+-                    }));
++                    return Err(Unmade::UnfitIm(
++                        crate::obs3::ImDiagInfo {
++                            subcause,
++                            explicit_modifier,
++                            imported,
++                            width: d.width,
++                            height: d.height,
++                            bytes_per_row,
++                            at,
++                            block_len,
++                            layout_size: layout.size,
++                            req_size: requirements.size,
++                            alignment: requirements.alignment,
++                            vk_format: plan.format,
++                            usage: d.usage,
++                        },
++                        ic3_info,
++                    ));
+                 }
+-                return Err(Unmade::Unfit(cause));
++                return Err(Unmade::Unfit(cause, ic3_info));
+             }
+             (Backing::InBlock, memory, base + at)
+         } else if let Bind::Heap {
+@@ -4948,6 +5033,7 @@ impl Texture {
+                 places: levels.clone().flat_map(level_places).collect(),
+                 form: named.form,
+                 im_meta: named.im_meta,
++                ic3_meta: named.ic3_meta,
+             }
+         });
+         let view = TextureInner {
+@@ -6262,6 +6348,7 @@ pub(crate) trait TextureObject {
+             },
+             host_import,
+             im_meta: named.im_meta,
++            ic3_meta: named.ic3_meta,
+         };
+         Some((&named.buffer, copy))
+     }
+@@ -6691,6 +6778,7 @@ impl Device {
+             }],
+             form: Form::InPlace,
+             im_meta: None,
++            ic3_meta: None,
+         };
+         let inner = TextureInner {
+             core: Arc::clone(core),
+@@ -6762,6 +6850,8 @@ pub(crate) struct OverCopy {
+     pub(crate) host_import: Option<crate::obs3::ImportedRange>,
+     /// INV-IM sub-cause & attribution metadata when `kind.cause == OverCause::ImageMemory`.
+     pub(crate) im_meta: Option<crate::obs3::ImCopyMeta>,
++    /// M4.6 `phase1-im-detail=1` attribution metadata across all `OverCause` variants.
++    pub(crate) ic3_meta: Option<crate::obs3::Ic3CopyMeta>,
+ }
+ 
+ impl crate::kept::Handle for Texture {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index a7f164563..22ee88a6e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5912,6 +5912,7 @@ method	metal2vulkan-runtime::CommandBuffer::add_scheduled_handler	pub fn add_sch
+ method	metal2vulkan-runtime::CommandBuffer::blit_command_encoder	pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error>
+ method	metal2vulkan-runtime::CommandBuffer::commit	pub fn commit(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::compute_command_encoder	pub fn compute_command_encoder(&self, dispatch_type: DispatchType) -> Result<ComputeCommandEncoder, Error>
++method	metal2vulkan-runtime::CommandBuffer::cpu_prof_snapshot	pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]>
+ method	metal2vulkan-runtime::CommandBuffer::encode_signal_event	pub fn encode_signal_event(&self, event: &Event, value: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::encode_wait_for_event	pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::enqueue	pub fn enqueue(&self) -> Result<(), Error>
+@@ -5972,9 +5973,10 @@ method	metal2vulkan-runtime::ComputePipelineState::thread_execution_width	pub fn
+ method	metal2vulkan-runtime::Counters::gauges	pub fn gauges(&self) -> Gauges
+ method	metal2vulkan-runtime::Counters::metrics	pub fn metrics(&self) -> Metrics
+ method	metal2vulkan-runtime::Counters::over_copy_kinds	pub fn over_copy_kinds(&self, from: usize) -> Vec<OverCopyKind>
++method	metal2vulkan-runtime::Counters::phase1_ic3_detail	pub fn phase1_ic3_detail(&self) -> Vec<[u64; 18]>
+ method	metal2vulkan-runtime::Counters::phase1_im_snapshot	pub fn phase1_im_snapshot(&self) -> Option<[u64; 64]>
+ method	metal2vulkan-runtime::Counters::phase1_im_top16	pub fn phase1_im_top16(&self) -> Vec<[u64; 16]>
+-method	metal2vulkan-runtime::Counters::phase1_pf_exec_snapshot	pub fn phase1_pf_exec_snapshot(&self) -> [u64; 9]
++method	metal2vulkan-runtime::Counters::phase1_pf_exec_snapshot	pub fn phase1_pf_exec_snapshot(&self) -> [u64; 10]
+ method	metal2vulkan-runtime::Counters::phase1_pf_snapshot	pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]>
+ method	metal2vulkan-runtime::Counters::phase1_runtime_extras	pub fn phase1_runtime_extras(&self) -> [u64; 2]
+ method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&self) -> Option<[u64; 63]>

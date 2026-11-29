@@ -202,6 +202,7 @@ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
 /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
 NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
 typedef uint32_t (*NmbSurfaceSeedFn)(const void *context);
+bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn surface_seed, const void *surface_context);
 // A texture over a surface with planes; a two-plane surface gives its OSType, the asked plane, its size, plane 1's offset and rows,
 // its YCbCr matrix (0 = BT.601/default, 1 = BT.709, 2 = BT.2020), and an optional IOSurface seed reader.
 NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset,
@@ -239,6 +240,8 @@ size_t nmb_function_attribute_at(const NmbFunction *, uint32_t at, char *name, s
 bool nmb_render_set_viewports(NmbEncoder *, const double *values, size_t count);
 bool nmb_render_set_scissors(NmbEncoder *, const uint64_t *values, size_t count);
 void nmb_texture_release(NmbTexture *);
+/* M4.7: update host IOSurfaceGetSeed() generation on this texture for Over seed-skip. */
+void nmb_texture_set_surface_seed(const NmbTexture *, uint32_t seed);
 void nmb_texture_describe(const NmbTexture *, struct NmbTextureDescriptor *out);
 bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row,
                          uint64_t bytes_per_image, uint64_t length);
@@ -452,9 +455,16 @@ bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode);
+bool nmb_render_set_color_store_action(NmbEncoder *, uint64_t action, uint32_t index);
+bool nmb_render_set_depth_store_action(NmbEncoder *, uint64_t action);
+bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 bool nmb_render_draw_indexed(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset,
                              uint32_t instances, int32_t base_vertex, uint32_t base_instance);
+bool nmb_render_draw_indirect(NmbEncoder *, uint64_t primitive, NmbBuffer *indirect, uint64_t indirect_offset);
+bool nmb_render_draw_indexed_indirect(NmbEncoder *, uint64_t primitive, uint64_t index_type, NmbBuffer *indices, uint64_t index_offset,
+                                      NmbBuffer *indirect, uint64_t indirect_offset);
 /* NULL buffer unsets it. */
 bool nmb_render_set_tessellation_factor_buffer(NmbEncoder *, NmbBuffer *, uint64_t offset, uint64_t instance_stride);
 bool nmb_render_set_tessellation_factor_scale(NmbEncoder *, float scale);
@@ -476,6 +486,12 @@ bool nmb_blit_buffer_to_texture(NmbEncoder *, NmbBuffer *source, uint64_t offset
 bool nmb_blit_texture_to_buffer(NmbEncoder *, NmbTexture *source, uint64_t slice, uint64_t level, const uint64_t origin[3],
                                 const uint64_t size[3], NmbBuffer *destination, uint64_t offset, uint64_t bytes_per_row,
                                 uint64_t bytes_per_image);
+bool nmb_blit_buffer_to_texture_options(NmbEncoder *, NmbBuffer *source, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image,
+                                        const uint64_t size[3], NmbTexture *destination, uint64_t slice, uint64_t level,
+                                        const uint64_t origin[3], uint64_t options);
+bool nmb_blit_texture_to_buffer_options(NmbEncoder *, NmbTexture *source, uint64_t slice, uint64_t level, const uint64_t origin[3],
+                                        const uint64_t size[3], NmbBuffer *destination, uint64_t offset, uint64_t bytes_per_row,
+                                        uint64_t bytes_per_image, uint64_t options);
 bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *);
 uint64_t nmb_command_buffer_diagnostic_id(const NmbCommandBuffer *buffer);
 void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
@@ -487,6 +503,39 @@ void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
    shared take, private take; first-use waits/ns; held releases/bytes.
    Version-1 statistics queries return false under runtime v2; their layouts are not equivalent. */
 bool nmb_device_runtime_metrics(const NmbDevice *, uint64_t *out);
+/* Version-3 Phase-1 observation metrics (48 u64 words; does not require SHENG_DIAG=1).
+   Writes min(capacity_u64, 48) words into out and stores actual written count in *out_written when non-null.
+   Layout: [0]=3; [1..3] bound_dispatches, address_dispatches, rendering_interrupts;
+   [4..10] barriers (pass_start, pass_home, blit, dispatch_hazard, upload, segment_end, other);
+   [11..14] attachment_loop_reads, unslotted_attachment_reads, attachment_read_copies, attachment_read_copy_bytes;
+   [15..19] draw facts (known plain, shader fetch declared, observed loop, observed shadow, unresolved); facts may overlap;
+   [20..22] completed nonempty encoders (plain, mixed, all-feedback (loop or shadow)); unresolved encoders counted separately;
+   [23..28] consumer_alloc [count, ns] for (owned, import, other);
+   [29..32] imported over-copy totals (up_copies, up_bytes, rb_copies, rb_bytes);
+   [33..40] imported over-copy total bytes by cause (HostMemory, Linear, LinearFeatures, Pitch, RenderReach, Alignment, ImageMemory, other);
+   [41..47] imported over-copy upload bytes for those first 7 causes (readback = total - upload). */
+bool nmb_device_runtime_metrics_v3(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+
+/* Same prefix as v3, followed by 12 OverCause records in enum order, each
+   readback count/bytes then upload count/bytes, then the unresolved encoder count.
+   Capacity and out_written are in u64 words. Failure writes a zero count. */
+bool nmb_device_phase1_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+/* OBS-5 PF1 adjacent render-encoder pass-fusion counters (12 u64 words, [0]=1). */
+bool nmb_device_phase1_pf_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+/* OPT-PF Part A + OPT-FB-INPASS execution counters (9 u64 words: [1, fused_pairs, deferred_parks, deferred_flushes, fused_chain_max, fused_saved_barriers, fb_inpass_enabled, fb_inpass_barriers, fb_lazy_begins_saved]). */
+bool nmb_device_phase1_pf_exec_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+bool nmb_device_phase1_ic3_detail(const NmbDevice *, uint64_t *out, uint32_t max_entries, uint32_t *out_entries);
+bool nmb_command_buffer_cpu_prof(const NmbCommandBuffer *, uint64_t *out24);
+/* Register optional Turnip C callbacks resolved from the RTLD_LOCAL Vulkan ICD handle. */
+bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*set_pass_tag)(const void *), void (*set_submit_seq)(uint64_t));
+bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*hook)(void *, uint32_t, bool, bool));
+bool nmb_device_set_turnip_surface_gen_hook(const NmbDevice *, uint64_t (*hook)(uint64_t));
+bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+bool nmb_device_set_darwin_submit_manifest(const NmbDevice *, bool enabled);
+bool nmb_device_phase1_im_report(const NmbDevice *, uint64_t *out, uint32_t capacity_u64, uint32_t *out_written);
+bool nmb_device_phase1_im_top16(const NmbDevice *, uint64_t *out, uint32_t max_entries, uint32_t *out_entries);
+/* Set optional OBS-5 (scene_id, frame_id) correlation context on an open command buffer. */
+void nmb_command_buffer_set_obs5_context(const NmbCommandBuffer *, uint32_t scene_id, uint32_t frame_id);
 
 // Retain consumer placement and index leases until command retirement.
 bool nmb_command_buffer_keep(const NmbCommandBuffer *, const void *, uint32_t kind);

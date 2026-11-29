@@ -22,6 +22,7 @@
 #include <ptrauth.h>
 #endif
 #include <unistd.h>
+#include <notify.h>
 #include <pwd.h>
 #include <fts.h>
 #include <mach/mach.h>
@@ -125,6 +126,19 @@ static bool bootArgSet(const char *key) {
     const char *at = bootArgToken(args, key);
     const size_t length = strlen(key);
     return at && (at[length] == 0 || at[length] == ' ');
+}
+static bool bootArgValue(const char *prefix, char *out, size_t outCap) {
+    if (!out || outCap < 2) return false;
+    char args[1100] = {};
+    size_t size = sizeof args - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
+    const char *at = bootArgToken(args, prefix);
+    if (!at) return false;
+    const char *val = at + strlen(prefix);
+    size_t n = 0;
+    while (val[n] && val[n] != ' ' && n + 1 < outCap) { out[n] = val[n]; ++n; }
+    out[n] = 0;
+    return n > 0;
 }
 // `site` is the slid address of that branch in the running QuartzCore; any other word there is left alone (0x6E41).
 [[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {
@@ -364,6 +378,93 @@ static id deviceForPort(unsigned port) {
         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);
         // diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
+        const bool phase1 = bootArgSet("phase1-obs=1");
+        if (phase1) setenv("SHENG_PHASE1_OBS", "1", 1); else unsetenv("SHENG_PHASE1_OBS");
+        if (phase1 && bootArgSet("phase1-stamps=1")) setenv("SHENG_PHASE1_STAMPS", "1", 1);
+        else unsetenv("SHENG_PHASE1_STAMPS");
+        if (phase1 && bootArgSet("phase1-sh=1")) setenv("SHENG_PHASE1_SH", "1", 1);
+        else unsetenv("SHENG_PHASE1_SH");
+        // m2v-dyn-fb=0: disable OPT-B1 dynamic attachment feedback loop state, falling back
+        // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
+        if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
+        else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
+        // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
+        if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
+        else unsetenv("METAL2VULKAN_FE_DEDUP");
+        // m2v-pass-fusion=0: disable OPT-PF Part A same-CB adjacent safe render-encoder fusion (default 1 after #678/#681 KEEP).
+        if (bootArgSet("m2v-pass-fusion=0")) unsetenv("METAL2VULKAN_PASS_FUSION");
+        else setenv("METAL2VULKAN_PASS_FUSION", "1", 1);
+        // m2v-fb-inpass=0: disable OPT-FB-INPASS in-pass BY_REGION feedback barriers + lazy begin (default 1 after M4 #699 KEEP + cross-pixel guard).
+        if (bootArgSet("m2v-fb-inpass=0")) unsetenv("METAL2VULKAN_FB_INPASS");
+        else setenv("METAL2VULKAN_FB_INPASS", "1", 1);
+        // m2v-cpu-prof=1: enable M4.6 single-frame exclusive WS/App CPU recording profiler (default 0).
+        if (bootArgSet("m2v-cpu-prof=1")) setenv("METAL2VULKAN_CPU_PROF", "1", 1);
+        else unsetenv("METAL2VULKAN_CPU_PROF");
+        // phase1-im-detail=1: enable M4.6 bounded IC3 > 256 KiB detail logging (Pitch/RenderReach/Alignment/ImageMemory; default 0).
+        if (bootArgSet("phase1-im-detail=1")) setenv("SHENG_PHASE1_IM_DETAIL", "1", 1);
+        else unsetenv("SHENG_PHASE1_IM_DETAIL");
+        // m2v-surface-use-cmdbuf=0: revert render-server IOSurface use-count tracking to NBTexture lifetime (default 1 = in-flight command buffer lifetime, fixing C2 CAImageQueue deadlock).
+        if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
+        else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
+        // M6.2..M6.4 wired GPU memory reclamation (M5.0 promoted default ON; =0 kill-switches preserved).
+        if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
+        else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+        if (bootArgSet("m2v-trim-reserves=0")) unsetenv("METAL2VULKAN_TRIM_RESERVES");
+        else setenv("METAL2VULKAN_TRIM_RESERVES", "1", 1);
+        char m6Val[32] = {};
+        if (bootArgValue("m2v-reserve-idle-ms=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_IDLE_MS", m6Val, 1);
+        else unsetenv("METAL2VULKAN_RESERVE_IDLE_MS");
+        if (bootArgValue("m2v-reserve-low-water-mb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", m6Val, 1);
+        else unsetenv("METAL2VULKAN_RESERVE_LOW_WATER_MB");
+        if (bootArgSet("tu-bo-cache-trim=0")) unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
+        else setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
+        if (bootArgValue("tu-bo-cache-max-bo-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", m6Val, 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+        if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
+        else unsetenv("TU_DARWIN_BO_CACHE_MAX_MB");
+        // tu-autotune=0..4: M5.0 promoted default ON = profiled (tu-autotune=1); =0 restores legacy bandwidth mode.
+        unsetenv("TU_AUTOTUNE_ALGO");
+        unsetenv("TU_AUTOTUNE_FLAGS");
+        if (bootArgSet("tu-autotune=0")) {
+            // Explicit override back to default bandwidth autotuner.
+        } else if (bootArgSet("tu-autotune=2")) {
+            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
+            setenv("TU_AUTOTUNE_FLAGS", "tune_small", 1);
+        } else if (bootArgSet("tu-autotune=3")) {
+            setenv("TU_AUTOTUNE_ALGO", "bandwidth", 1);
+            setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 1);
+        } else if (bootArgSet("tu-autotune=4")) {
+            setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 1);
+        } else {
+            setenv("TU_AUTOTUNE_ALGO", "profiled", 1);
+        }
+        // tu-linear-exact-h=0: disable OPT-C exact-height linear layout for explicit-modifier sampled images.
+        if (bootArgSet("tu-linear-exact-h=0")) setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT", "0", 1);
+        else unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT");
+        // OPT-C-RT exact-height linear layout for explicit-modifier COLOR_ATTACHMENT images (M5.0 promoted default ON; =0 kill-switch).
+        if (bootArgSet("tu-linear-exact-h-rt=0") || bootArgSet("tu-rt-h=0"))
+            unsetenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT");
+        else setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
+        // Inline encoding on caller thread (gEncodeThread=0; M5.0 promoted default ON; =0 kill-switch).
+        if (bootArgSet("m2v-inline-encode=0") || bootArgSet("m2v-inline=0"))
+            unsetenv("METAL2VULKAN_INLINE_ENCODE");
+        else setenv("METAL2VULKAN_INLINE_ENCODE", "1", 1);
+        // M4.7 kill-switches (all default ON = 1; =0 disables).
+        if (bootArgSet("m2v-dontcare-store=0")) setenv("METAL2VULKAN_DONTCARE_STORE", "0", 1);
+        else unsetenv("METAL2VULKAN_DONTCARE_STORE");
+        if (bootArgSet("m2v-over-directional=0")) setenv("METAL2VULKAN_OVER_DIRECTIONAL", "0", 1);
+        else unsetenv("METAL2VULKAN_OVER_DIRECTIONAL");
+        if (bootArgSet("m2v-over-seed-skip=0")) setenv("METAL2VULKAN_OVER_SEED_SKIP", "0", 1);
+        else unsetenv("METAL2VULKAN_OVER_SEED_SKIP");
+        // M4.8 / M7 Wave 1 capability, MSAA, and transaction-present toggles (boot-arg A/B controllable).
+        if (bootArgSet("m2v-mac-family=0")) setenv("METAL2VULKAN_MAC_FAMILY", "0", 1);
+        else unsetenv("METAL2VULKAN_MAC_FAMILY");
+        if (bootArgSet("m2v-msaa=1")) setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+        else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+        if (bootArgSet("m2v-honest-samples=1")) setenv("METAL2VULKAN_HONEST_SAMPLES", "1", 1);
+        else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
+        if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
+        else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {
@@ -454,7 +555,26 @@ static id deviceForPort(unsigned port) {
             if (!bootArgSet("gpu-prime-system=0"))
                 native_bridge_metal_system_cache(systemcache::kReaderPath, systemcache::kOwners, 2, false);
             device = clientDevice(port);
-            if (device) iogpu::install(device, port);
+            if (device) {
+                iogpu::install(device, port);
+                if (phase1 && getenv("SHENG_PHASE1_OUT")) {
+                    atexit([] { native_bridge_metal_phase1_flush(); });
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    pthread_attr_setstacksize(&attr, 1u << 20);
+                    pthread_t obs;
+                    if (!pthread_create(&obs, &attr, [](void *) -> void * {
+                        pthread_setname_np("metal-phase1-obs5");
+                        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                        for (uint64_t seq = 1;; ++seq) {
+                            native_bridge_metal_phase1_sample(seq);
+                            sleep(6);
+                        }
+                    }, nullptr)) {}
+                    pthread_attr_destroy(&attr);
+                }
+            }
             return device;
         }
 #else
@@ -632,6 +752,28 @@ static id deviceForPort(unsigned port) {
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attributes, 1u << 20);
         // The telemetry table with diag=1 (streamTelemetry); without it the thread does not exist.
+        if (phase1) {
+            atexit([] { native_bridge_metal_phase1_flush(); });
+            int tokDrag = 0, tokCc = 0;
+            notify_register_dispatch("com.unixnu.phase1.ws.corr.snap.drag", &tokDrag,
+                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
+                native_bridge_metal_phase1_snapshot_corr("drag");
+            });
+            notify_register_dispatch("com.unixnu.phase1.ws.corr.snap.cc", &tokCc,
+                                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
+                native_bridge_metal_phase1_snapshot_corr("cc");
+            });
+            pthread_t observer;
+            if (pthread_create(&observer, &attributes, [](void *) -> void * {
+                pthread_setname_np("metal-phase1");
+                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                for (uint64_t seq = 1;; ++seq) {
+                    native_bridge_metal_phase1_sample(seq);
+                    sleep(6);
+                }
+            }, nullptr))
+                os_log_error(OS_LOG_DEFAULT, "NativeAdrenoMetal phase1 observer failed to start");
+        }
         if (getenv("SHENG_DIAG")) {
             pthread_t telemetry;
             pthread_create(&telemetry, &attributes, streamTelemetry, gpu);

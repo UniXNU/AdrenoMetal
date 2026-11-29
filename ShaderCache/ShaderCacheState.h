@@ -6,12 +6,17 @@
 #include <unistd.h>
 
 static NSString *const SCStorage = @"/private/var/tmp/NativeAdrenoMetal.cache";
+static NSString *const SCSystemPlugin = @"/System/Library/Extensions/NativeAdrenoMetal.bundle";
 static NSString *const SCPlugin = @"/Library/GPUBundles/NativeAdrenoMetal.bundle";
+static NSString *SCResolvedPlugin() {
+    if (access(SCSystemPlugin.fileSystemRepresentation, F_OK) == 0) return SCSystemPlugin;
+    return SCPlugin;
+}
 static NSString *const SCApplication = @"/Applications/Shader Cache.app";
 
 static NSString *SCPath(NSString *name) {return [SCStorage stringByAppendingPathComponent:name];}
 static NSString *SCInstalledBuild() {
-    NSData *data = [NSData dataWithContentsOfFile:[SCPlugin stringByAppendingPathComponent:@"Contents/Resources/gpu-build.json"]];
+    NSData *data = [NSData dataWithContentsOfFile:[SCResolvedPlugin() stringByAppendingPathComponent:@"Contents/Resources/gpu-build.json"]];
     if (!data) return @"";
     NSDictionary *build = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if ([build[@"cache_build"] isKindOfClass:NSString.class]) return build[@"cache_build"];

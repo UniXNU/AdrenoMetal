@@ -1,0 +1,922 @@
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 780110d8a..75aceaab0 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -138,6 +138,7 @@ impl CommandBuffer {
+     /// buffer is open.
+     pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error> {
+         let mut building = self.open_encoder()?;
++        building.break_render_fusion();
+         building.count(Metric::Passes);
+         Ok(BlitCommandEncoder {
+             command_buffer: self.clone(),
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 93a9b4438..1f7ad1f14 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -236,6 +236,10 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
++    pub(crate) cb_seq: u64,
++    pub(crate) obs5_scene_id: u32,
++    pub(crate) obs5_frame_id: u32,
++    pub(crate) prev_render: Option<crate::counters::FusionEncoderSummary>,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -401,6 +405,11 @@ impl CommandBuffer {
+     /// A new command buffer of `queue`, which counted it live, keeping its objects in `kept`,
+     /// empty, the lists of a retired one where the queue had them.
+     pub(crate) fn new(queue: Arc<QueueInner>, device: Device, kept: Objects) -> CommandBuffer {
++        let cb_seq = if device.core().counters.phase1 {
++            device.core().counters.next_cb_seq()
++        } else {
++            0
++        };
+         CommandBuffer {
+             inner: Arc::new(CbInner {
+                 queue,
+@@ -441,6 +450,10 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
++                        cb_seq,
++                        obs5_scene_id: 0,
++                        obs5_frame_id: 0,
++                        prev_render: None,
+                     }),
+                     ended: None,
+                     times: Times::default(),
+@@ -456,6 +469,16 @@ impl CommandBuffer {
+         lock(&self.inner.state)
+     }
+ 
++    /// Sets optional OBS-5 `(scene_id, frame_id)` correlation context for passes encoded in this
++    /// command buffer (ignored after commit).
++    pub fn set_obs5_context(&self, scene_id: u32, frame_id: u32) {
++        let mut state = self.state();
++        if let Some(building) = state.building.as_mut() {
++            building.obs5_scene_id = scene_id;
++            building.obs5_frame_id = frame_id;
++        }
++    }
++
+     /// Delay scheduling until the final native display write has reached the driver.
+     /// The consumer presents outside Vulkan and captures the driver's submitted fence
+     /// from its scheduled handler or after `wait_until_scheduled` returns.
+@@ -1063,7 +1086,14 @@ impl Building {
+     /// Starts a new segment after the last one. A segment that signals passes its Direct3D 11
+     /// planes on: one kept after the signal is kept for the command that splits
+     /// ([`keep_texture`](Self::keep_texture)).
++    pub(crate) fn break_render_fusion(&mut self) {
++        if self.prev_render.take().is_some() && self.device.core().counters.phase1 {
++            self.device.core().counters.note_pf_broken_by_non_render();
++        }
++    }
++
+     fn split(&mut self) -> Result<(), Error> {
++        self.break_render_fusion();
+         self.close(&[], None)?;
+         let last = self.last();
+         let mut next = Segment::default();
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 085572358..b7ce764db 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -6,7 +6,7 @@
+ use crate::pipeline::DispatchVariant;
+ use crate::{PixelFormat, TextureUsage};
+ use std::collections::VecDeque;
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ /// The most threads a device runs at once: its reaper, block-maker, submit and completion
+@@ -647,9 +647,107 @@ pub struct OverCopyKind {
+ #[derive(Clone)]
+ pub struct Counters {
+     pub(crate) phase1: bool,
++    pub(crate) pid: u32,
++    pub(crate) proc_role: u32,
+     atomics: Arc<Atomics>,
+ }
+ 
++/// Cross-layer correlation tag passed synchronously to Turnip around `vkCmdEndRendering`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Phase1CorrTag {
++    pub(crate) pid: u32,
++    pub(crate) proc_role: u32,
++    pub(crate) cb_seq: u64,
++    pub(crate) encoder_seq: u64,
++    pub(crate) resumed_pass_idx: u32,
++    pub(crate) m2v_flags: u32,
++    pub(crate) scene_id: u32,
++    pub(crate) frame_id: u32,
++}
++
++/// Per-attachment summary for adjacent render-encoder fusion observation (`PF1`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct FusionAttachment {
++    pub(crate) active: bool,
++    pub(crate) texture_id: u32,
++    pub(crate) level: u32,
++    pub(crate) slice: u32,
++    /// Metal-requested LoadAction: 0=DontCare, 1=Load, 2=Clear.
++    pub(crate) load_action: u8,
++    /// Metal-requested StoreAction: 0=DontCare, 1=Store, 2=Resolve, 3=StoreAndResolve, 4=Unknown, 5=Other.
++    pub(crate) store_action: u8,
++    pub(crate) has_resolve: bool,
++    pub(crate) eligible: bool,
++    pub(crate) bpp_samples: u64,
++}
++
++/// Completed render-encoder summary for adjacent fusion eligibility (`PF1`).
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct FusionEncoderSummary {
++    pub(crate) body_safe: bool,
++    pub(crate) area: [u32; 2],
++    pub(crate) layers: u32,
++    pub(crate) att: [FusionAttachment; 10],
++}
++
++pub(crate) fn can_fuse_adjacent(
++    prev: &FusionEncoderSummary,
++    curr: &FusionEncoderSummary,
++) -> Result<(u64, u64), usize> {
++    if !prev.body_safe || !curr.body_safe {
++        return Err(0); // reject_body_unsafe
++    }
++    if prev.area != curr.area || prev.layers != curr.layers {
++        return Err(1); // reject_geometry_mismatch
++    }
++    let mut any_active = false;
++    for i in 0..10 {
++        let a = &prev.att[i];
++        let b = &curr.att[i];
++        if a.active != b.active {
++            return Err(2); // reject_attachment_mismatch
++        }
++        if a.active {
++            any_active = true;
++            if a.texture_id != b.texture_id || a.level != b.level || a.slice != b.slice {
++                return Err(2);
++            }
++        }
++    }
++    if !any_active {
++        return Err(2);
++    }
++    for i in 0..10 {
++        let a = &prev.att[i];
++        let b = &curr.att[i];
++        if a.active && (!a.eligible || !b.eligible || a.has_resolve || b.has_resolve) {
++            return Err(4); // reject_resolve_or_ineligible
++        }
++    }
++    let mut saved_bytes: u64 = 0;
++    let w = u64::from(curr.area[0]);
++    let h = u64::from(curr.area[1]);
++    let layers = u64::from(curr.layers.max(1));
++    for i in 0..10 {
++        let a = &prev.att[i];
++        let b = &curr.att[i];
++        if a.active {
++            if a.store_action != 1 || b.load_action != 1 {
++                return Err(3); // reject_load_store_action
++            }
++            saved_bytes = saved_bytes.saturating_add(
++                2u64.saturating_mul(w)
++                    .saturating_mul(h)
++                    .saturating_mul(layers)
++                    .saturating_mul(b.bpp_samples),
++            );
++        }
++    }
++    let area_kpx = w.saturating_mul(h) / 1000;
++    Ok((area_kpx, saved_bytes))
++}
++
+ #[derive(Default)]
+ struct Atomics {
+     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
+@@ -763,6 +861,14 @@ struct Atomics {
+     draw_feedback_kinds: [AtomicU64; 5],
+     encoder_feedback: [AtomicU64; 4],
+     consumer_alloc_by_bucket: [[AtomicU64; 2]; 3],
++    obs5_next_cb_seq: AtomicU64,
++    obs5_next_encoder_seq: AtomicU64,
++    obs5_next_submit_seq: AtomicU64,
++    obs5_pf_counts: [AtomicU64; 12],
++    obs5_turnip_pass_tag_fn: AtomicUsize,
++    obs5_turnip_submit_seq_fn: AtomicUsize,
++    obs5_rendering_interrupts: AtomicU64,
++    obs5_address_dispatches: AtomicU64,
+     /// The first [`OVER_COPY_KINDS`] kinds copied, in that order ([`Counters::over_copy_kinds`]).
+     over_kinds: Mutex<Vec<OverCopyKind>>,
+     over_copies_unkept_kind: AtomicU64,
+@@ -901,8 +1007,23 @@ struct Atomics {
+ impl Counters {
+     /// Counters at zero, for a new device.
+     pub(crate) fn new() -> Counters {
++        let phase1 = std::env::var_os("SHENG_PHASE1_OBS").as_deref() == Some(std::ffi::OsStr::new("1"));
++        let pid = std::process::id();
++        let proc_role = {
++            let exe = std::env::current_exe().ok();
++            let name = exe.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
++            if name == "WindowServer" || name == "backboardd" {
++                1
++            } else if name.contains("Obs5Bench") || std::env::var_os("SHENG_PHASE1_OUT").is_some() {
++                2
++            } else {
++                3
++            }
++        };
+         Counters {
+-            phase1: std::env::var_os("SHENG_PHASE1_OBS").as_deref() == Some(std::ffi::OsStr::new("1")),
++            phase1,
++            pid,
++            proc_role,
+             atomics: Arc::default(),
+         }
+     }
+@@ -1486,6 +1607,121 @@ impl Counters {
+         Some(words)
+     }
+ 
++    /// Registers optional Turnip C callbacks (`tu_darwin_phase1_set_pass_tag` and
++    /// `tu_darwin_phase1_set_submit_seq`) resolved from the loaded Vulkan ICD handle.
++    ///
++    /// # Safety
++    ///
++    /// Each non-`None` function pointer must remain valid for the lifetime of this device and
++    /// obey the C ABI expected by Turnip's phase-1 correlation hooks.
++    pub unsafe fn set_phase1_turnip_hooks(
++        &self,
++        set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
++        set_submit_seq: Option<unsafe extern "C" fn(u64)>,
++    ) {
++        self.atomics.obs5_turnip_pass_tag_fn.store(
++            set_pass_tag.map_or(0, |f| f as usize),
++            Relaxed,
++        );
++        self.atomics.obs5_turnip_submit_seq_fn.store(
++            set_submit_seq.map_or(0, |f| f as usize),
++            Relaxed,
++        );
++    }
++
++    /// Optional OBS-5 adjacent render-encoder pass-fusion snapshot (`PF1`, 12 cumulative `u64`
++    /// words, `[0] = 1`). Returns `None` when phase-1 observation is inactive.
++    pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]> {
++        if !self.phase1 {
++            return None;
++        }
++        let mut out = [0u64; 12];
++        out[0] = 1;
++        for i in 1..12 {
++            out[i] = self.atomics.obs5_pf_counts[i].load(Relaxed);
++        }
++        Some(out)
++    }
++
++    pub(crate) fn next_cb_seq(&self) -> u64 {
++        self.atomics.obs5_next_cb_seq.fetch_add(1, Relaxed) + 1
++    }
++
++    pub(crate) fn next_encoder_seq(&self) -> u64 {
++        self.atomics.obs5_next_encoder_seq.fetch_add(1, Relaxed) + 1
++    }
++
++    pub(crate) fn next_submit_seq(&self) -> u64 {
++        self.atomics.obs5_next_submit_seq.fetch_add(1, Relaxed) + 1
++    }
++
++    pub(crate) fn call_turnip_pass_tag(&self, tag: Option<&Phase1CorrTag>) {
++        let addr = self.atomics.obs5_turnip_pass_tag_fn.load(Relaxed);
++        if addr != 0 {
++            // SAFETY: registered by the host frontend from the loaded Turnip dylib.
++            let func: unsafe extern "C" fn(*const std::ffi::c_void) = unsafe { std::mem::transmute(addr) };
++            let ptr = tag.map_or(std::ptr::null(), |t| (t as *const Phase1CorrTag).cast());
++            unsafe { func(ptr) };
++        }
++    }
++
++    pub(crate) fn call_turnip_submit_seq(&self, submit_seq: u64) {
++        let addr = self.atomics.obs5_turnip_submit_seq_fn.load(Relaxed);
++        if addr != 0 {
++            // SAFETY: registered by the host frontend from the loaded Turnip dylib.
++            let func: unsafe extern "C" fn(u64) = unsafe { std::mem::transmute(addr) };
++            unsafe { func(submit_seq) };
++        }
++    }
++
++    pub(crate) fn note_pf_adjacent(
++        &self,
++        prev: &FusionEncoderSummary,
++        curr: &FusionEncoderSummary,
++    ) -> bool {
++        let pf = &self.atomics.obs5_pf_counts;
++        pf[1].fetch_add(1, Relaxed);
++        match can_fuse_adjacent(prev, curr) {
++            Ok((area_kpx, est_saved_bytes)) => {
++                pf[2].fetch_add(1, Relaxed);
++                pf[3].fetch_add(area_kpx, Relaxed);
++                pf[4].fetch_add(est_saved_bytes, Relaxed);
++                true
++            }
++            Err(reason_idx) => {
++                pf[5 + reason_idx].fetch_add(1, Relaxed);
++                false
++            }
++        }
++    }
++
++    pub(crate) fn note_pf_broken_by_non_render(&self) {
++        self.atomics.obs5_pf_counts[10].fetch_add(1, Relaxed);
++    }
++
++    /// Cumulative `(rendering_interrupts, address_dispatches)` recorded when phase-1 observation
++    /// is active (fills fields not yet split in `Metrics` on `UniXNU/metal2vulkan@87a869f7`).
++    pub fn phase1_runtime_extras(&self) -> [u64; 2] {
++        [
++            self.atomics.obs5_rendering_interrupts.load(Relaxed),
++            self.atomics.obs5_address_dispatches.load(Relaxed),
++        ]
++    }
++
++    pub(crate) fn note_rendering_interrupt(&self) {
++        self.atomics.obs5_rendering_interrupts.fetch_add(1, Relaxed);
++    }
++
++    pub(crate) fn note_address_dispatch(&self) {
++        self.atomics.obs5_address_dispatches.fetch_add(1, Relaxed);
++    }
++
++    pub(crate) fn note_pf_dontcare_stores(&self, count: u64) {
++        if count > 0 {
++            self.atomics.obs5_pf_counts[11].fetch_add(count, Relaxed);
++        }
++    }
++
+     /// `copies` more copies of attachments' images into their shadows, of `bytes`
+     /// ([`Metrics::attachment_read_copies`], [`Metrics::attachment_read_copy_bytes`]), which
+     /// count in [`Metrics::bytes_copied`] too.
+@@ -3419,3 +3655,62 @@ pub struct Gauges {
+     /// the device is dropped.
+     pub preprocess_idle_bytes: u64,
+ }
++
++#[cfg(test)]
++mod obs5_fusion_tests {
++    use super::*;
++
++    fn mk_att(id: u32, load: u8, store: u8) -> FusionAttachment {
++        FusionAttachment {
++            active: true,
++            texture_id: id,
++            level: 0,
++            slice: 0,
++            load_action: load,
++            store_action: store,
++            has_resolve: false,
++            eligible: true,
++            bpp_samples: 4,
++        }
++    }
++
++    fn mk_summary(safe: bool, area: [u32; 2], att0: FusionAttachment) -> FusionEncoderSummary {
++        let mut att = [FusionAttachment::default(); 10];
++        att[0] = att0;
++        FusionEncoderSummary { body_safe: safe, area, layers: 1, att }
++    }
++
++    #[test]
++    fn can_fuse_adjacent_matches_spec_rules() {
++        let prev = mk_summary(true, [1024, 1024], mk_att(7, 2, 1));
++        let curr = mk_summary(true, [1024, 1024], mk_att(7, 1, 1));
++        assert_eq!(can_fuse_adjacent(&prev, &curr), Ok((1048, 2 * 1024 * 1024 * 4)));
++
++        let unsafe_curr = mk_summary(false, [1024, 1024], mk_att(7, 1, 1));
++        assert_eq!(can_fuse_adjacent(&prev, &unsafe_curr), Err(0));
++
++        let bad_geo = mk_summary(true, [512, 512], mk_att(7, 1, 1));
++        assert_eq!(can_fuse_adjacent(&prev, &bad_geo), Err(1));
++
++        let bad_att = mk_summary(true, [1024, 1024], mk_att(8, 1, 1));
++        assert_eq!(can_fuse_adjacent(&prev, &bad_att), Err(2));
++
++        let bad_action = mk_summary(true, [1024, 1024], mk_att(7, 2, 1));
++        assert_eq!(can_fuse_adjacent(&prev, &bad_action), Err(3));
++
++        let mut resolved = mk_att(7, 1, 1);
++        resolved.has_resolve = true;
++        let bad_res = mk_summary(true, [1024, 1024], resolved);
++        assert_eq!(can_fuse_adjacent(&prev, &bad_res), Err(4));
++        // Disjoint sub-allocations within the same 16 MiB pool BlockId must not alias;
++        // overlapping ranges within the same BlockId must alias.
++        let blk = crate::memory::BlockId(42);
++        let target = crate::over::Span { block: blk, start: 0, end: 4096 };
++        let disjoint_vbuf = crate::over::Span { block: blk, start: 4096, end: 4352 };
++        let overlap_buf = crate::over::Span { block: blk, start: 2048, end: 6144 };
++        let other_blk = crate::over::Span { block: crate::memory::BlockId(43), start: 0, end: 4096 };
++        assert!(!disjoint_vbuf.meets(target));
++        assert!(overlap_buf.meets(target));
++        assert!(!other_blk.meets(target));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index c9ede4559..ee01d2ed5 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -460,6 +460,7 @@ impl CommandBuffer {
+         dispatch_type: DispatchType,
+     ) -> Result<ComputeCommandEncoder, Error> {
+         let mut building = self.open_encoder()?;
++        building.break_render_fusion();
+         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+         // nothing uses the borrow after that.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+@@ -2010,6 +2011,9 @@ impl Building {
+                 }
+             }
+         }
++        if core.counters.phase1 {
++            core.counters.note_address_dispatch();
++        }
+         Ok(())
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 07edd96e8..3acf869ab 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -71,7 +71,7 @@ pub(crate) struct Span {
+ 
+ impl Span {
+     /// Whether the two hold a byte in common.
+-    fn meets(self, other: Span) -> bool {
++    pub(crate) fn meets(self, other: Span) -> bool {
+         self.block == other.block && meets((self.start, self.end), (other.start, other.end))
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 427248a2e..b29ed6dda 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -522,6 +522,8 @@ pub(crate) struct Target {
+     pub(crate) layout: vk::ImageLayout,
+     load: vk::AttachmentLoadOp,
+     store: vk::AttachmentStoreOp,
++    pub(crate) metal_load: LoadAction,
++    pub(crate) metal_store: StoreAction,
+     clear: vk::ClearValue,
+     /// Where its store action resolves, its resolve, boxed: a pass that resolves nothing moves
+     /// no resolve's room.
+@@ -582,6 +584,52 @@ impl Target {
+     pub(crate) fn range(&self) -> vk::ImageSubresourceRange {
+         range(&self.attachment)
+     }
++
++    pub(crate) fn obs_fusion_attachment(
++        &self,
++        store_override: Option<StoreAction>,
++    ) -> crate::counters::FusionAttachment {
++        let d = self.texture.descriptor();
++        let pf_info = crate::pixel_format_info::pixel_format_info(u64::from(d.pixel_format.as_raw()));
++        let bpp = if (pf_info.flags & 0x400) == 0 && pf_info.words[0] > 0 {
++            u64::from(pf_info.words[0])
++        } else if pf_info.words[0] > 0 {
++            let bw = u64::from(pf_info.words[1].max(1));
++            let bh = u64::from(pf_info.words[2].max(1));
++            (u64::from(pf_info.words[0]) / (bw * bh)).max(1)
++        } else {
++            4
++        };
++        let samples = u64::from(d.sample_count.max(1));
++        let load_code = match self.metal_load {
++            LoadAction::DontCare => 0,
++            LoadAction::Load => 1,
++            LoadAction::Clear => 2,
++        };
++        let eff_store = store_override.unwrap_or(self.metal_store);
++        let store_code = match eff_store {
++            StoreAction::DontCare => 0,
++            StoreAction::Store => 1,
++            StoreAction::MultisampleResolve => 2,
++            StoreAction::StoreAndMultisampleResolve => 3,
++            StoreAction::Unknown => 4,
++            StoreAction::CustomSampleDepthStore => 5,
++        };
++        let eligible = d.storage_mode != crate::StorageMode::Memoryless
++            && !self.texture.obs_is_over_copied()
++            && self.resolve.is_none();
++        crate::counters::FusionAttachment {
++            active: true,
++            texture_id: self.texture.obs_texture_id(),
++            level: self.attachment.level,
++            slice: self.attachment.layer,
++            load_action: load_code,
++            store_action: store_code,
++            has_resolve: self.resolve.is_some(),
++            eligible,
++            bpp_samples: bpp.saturating_mul(samples),
++        }
++    }
+ }
+ 
+ /// The barrier that moves `range` of `image` from `old` to `new`, after every earlier command and
+@@ -1166,12 +1214,12 @@ fn resolve(
+ fn target(
+     texture: &Texture,
+     attachment: Attachment,
+-    load: LoadAction,
+-    store: StoreAction,
++    metal_load: LoadAction,
++    metal_store: StoreAction,
+     clear: vk::ClearValue,
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
+-    let (load, store) = ops(load, store)?;
++    let (load, store) = ops(metal_load, metal_store)?;
+     let layout = match attachment.home {
+         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+         home => home,
+@@ -1182,6 +1230,8 @@ fn target(
+         layout,
+         load,
+         store,
++        metal_load,
++        metal_store,
+         clear,
+         resolve,
+     })
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 190981f64..d9b98c3cd 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -735,6 +735,17 @@ pub struct RenderCommandEncoder {
+     /// pass moved and the shadows the last draw read: the next draw pushes them as they are.
+     push_filled: bool,
+     obs_encoder_kinds: u8,
++    obs_encoder_seq: u64,
++    obs_resumed_pass_idx: u32,
++    obs_pass_flags: u32,
++    obs_pass_draws: u32,
++    obs_interrupt_count: u32,
++    obs_used_depth_test_or_write: bool,
++    obs_used_visibility: bool,
++    obs_wrote_non_attachment: bool,
++    obs_read_attachment_alias: bool,
++    obs_triggered_shadow_or_over: bool,
++    obs_store_overrides: [Option<StoreAction>; 10],
+ }
+ 
+ impl CommandBuffer {
+@@ -763,6 +774,12 @@ impl CommandBuffer {
+         match begin(&mut building, &core, descriptor) {
+             Ok((pass, command, visibility)) => {
+                 let [width, height] = pass.area;
++                let obs_encoder_seq = if core.counters.phase1 {
++                    core.counters.next_encoder_seq()
++                } else {
++                    0
++                };
++                let obs_used_visibility = visibility.is_some();
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+@@ -812,6 +829,17 @@ impl CommandBuffer {
+                     blocks: [Vec::new(), Vec::new()],
+                     push_filled: false,
+                     obs_encoder_kinds: 0,
++                    obs_encoder_seq,
++                    obs_resumed_pass_idx: 0,
++                    obs_pass_flags: 0,
++                    obs_pass_draws: 0,
++                    obs_interrupt_count: 0,
++                    obs_used_depth_test_or_write: false,
++                    obs_used_visibility,
++                    obs_wrote_non_attachment: false,
++                    obs_read_attachment_alias: false,
++                    obs_triggered_shadow_or_over: false,
++                    obs_store_overrides: [None; 10],
+                     pass,
+                 })
+             }
+@@ -1511,6 +1539,9 @@ impl RenderCommandEncoder {
+         mode: VisibilityResultMode,
+         offset: u64,
+     ) -> Result<(), Error> {
++        if mode != VisibilityResultMode::Disabled {
++            self.obs_used_visibility = true;
++        }
+         if mode == VisibilityResultMode::Disabled {
+             // SAFETY: the command buffer is inside the pass's rendering and keeps the query's pool
+             // until it retires.
+@@ -1690,7 +1721,11 @@ impl RenderCommandEncoder {
+         action: StoreAction,
+         index: usize,
+     ) -> Result<(), Error> {
+-        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))
++        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))?;
++        if index < 8 {
++            self.obs_store_overrides[index] = Some(action);
++        }
++        Ok(())
+     }
+ 
+     /// `setDepthStoreAction:`: the store action of the depth attachment, as
+@@ -1698,7 +1733,9 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.depth.as_ref())
++        later_store(action, self.pass.depth.as_ref())?;
++        self.obs_store_overrides[8] = Some(action);
++        Ok(())
+     }
+ 
+     /// `setStencilStoreAction:`: the store action of the stencil attachment, as
+@@ -1706,7 +1743,9 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.stencil.as_ref())
++        later_store(action, self.pass.stencil.as_ref())?;
++        self.obs_store_overrides[9] = Some(action);
++        Ok(())
+     }
+ 
+     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
+@@ -2465,6 +2504,36 @@ impl RenderCommandEncoder {
+         }
+         let obs_declared = !draws.fetched.is_empty();
+         let obs_indirect = draws.reads_unbound || draws.writes_unbound;
++        let (obs_writes_non_att, obs_aliases_target) = if self.core.counters.phase1 {
++            let writes = draws.writes_unbound
++                || self.declared.host_write
++                || draws.buffers.iter().any(|&(_, _, a)| a.writes())
++                || draws.textures.iter().any(|&(_, _, a)| a.writes())
++                || self.declared.each.iter().any(|d| d.1.writes());
++            let aliases = !self.obs_read_attachment_alias
++                && (draws.textures.iter().any(|&(table, slot, _)| {
++                    self.tables[table].texture(slot).is_some_and(|tex| {
++                        let hz = tex.hazard_id();
++                        let sp = tex.obs_span();
++                        self.pass.targets().any(|t| {
++                            t.texture.hazard_id() == hz
++                                || sp.zip(t.texture.obs_span()).is_some_and(|(a, b)| a.meets(b))
++                        })
++                    })
++                }) || draws.buffers.iter().any(|&(table, slot, _)| {
++                    self.tables[table].buffer(slot).is_some_and(|buf| {
++                        let hz = buf.id();
++                        let sp = buf.span();
++                        self.pass.targets().any(|t| {
++                            t.texture.hazard_id() == hz
++                                || t.texture.obs_span().is_some_and(|ts| sp.meets(ts))
++                        })
++                    })
++                }));
++            (writes, aliases)
++        } else {
++            (false, false)
++        };
+         let reads = match self.facts.attachments {
+             true => Some(self.attachment_reads(draws)?),
+             false => None,
+@@ -2846,6 +2915,25 @@ impl RenderCommandEncoder {
+             let plain = !feedback && !unknown;
+             self.core.counters.feedback_draw([plain, obs_declared, obs_reads_loop, obs_reads_shadow, unknown]);
+             self.obs_encoder_kinds |= if unknown { 4 } else if feedback { 2 } else { 1 };
++            self.obs_pass_draws = self.obs_pass_draws.saturating_add(1);
++            if plain { self.obs_pass_flags |= 0x01; }
++            if obs_reads_loop { self.obs_pass_flags |= 0x02; }
++            if obs_reads_shadow { self.obs_pass_flags |= 0x04; }
++            if unknown { self.obs_pass_flags |= 0x08; }
++            if obs_declared { self.obs_pass_flags |= 0x10; }
++            let (dt, dw, _) = self.tests.depth();
++            if dt || dw {
++                self.obs_used_depth_test_or_write = true;
++            }
++            if obs_writes_non_att {
++                self.obs_wrote_non_attachment = true;
++            }
++            if feedback || obs_aliases_target {
++                self.obs_read_attachment_alias = true;
++            }
++            if obs_reads_shadow {
++                self.obs_triggered_shadow_or_over = true;
++            }
+         }
+         Ok(())
+     }
+@@ -3556,9 +3644,34 @@ impl RenderCommandEncoder {
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
++        if core.counters.phase1 {
++            let mut flags = self.obs_pass_flags | 0x80; // ENDED_BY_INTERRUPT
++            if self.obs_pass_draws == 0 {
++                flags |= 0x20; // PASS_EMPTY
++            }
++            let tag = crate::counters::Phase1CorrTag {
++                pid: core.counters.pid,
++                proc_role: core.counters.proc_role,
++                cb_seq: building.cb_seq,
++                encoder_seq: self.obs_encoder_seq,
++                resumed_pass_idx: self.obs_resumed_pass_idx,
++                m2v_flags: flags,
++                scene_id: building.obs5_scene_id,
++                frame_id: building.obs5_frame_id,
++            };
++            core.counters.call_turnip_pass_tag(Some(&tag));
++        }
+         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
+         // into while the encoder holds it.
+         unsafe { core.device.cmd_end_rendering(self.command) };
++        if core.counters.phase1 {
++            core.counters.call_turnip_pass_tag(None);
++            core.counters.note_rendering_interrupt();
++            self.obs_resumed_pass_idx = self.obs_resumed_pass_idx.saturating_add(1);
++            self.obs_interrupt_count = self.obs_interrupt_count.saturating_add(1);
++            self.obs_pass_flags = 0;
++            self.obs_pass_draws = 0;
++        }
+         let recorded = record(building, core);
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
+@@ -3580,8 +3693,54 @@ impl RenderCommandEncoder {
+             return;
+         };
+         let core = &*self.core;
++        let mut obs_fusible = false;
+         if core.counters.phase1 {
+             core.counters.feedback_encoder(self.obs_encoder_kinds);
++            let has_over_target = self.pass.targets().any(|t| t.texture.obs_is_over_copied());
++            let body_safe = !self.obs_used_visibility
++                && self.visibility.is_none()
++                && (self.pass.depth.is_some() || !self.obs_used_depth_test_or_write)
++                && self.obs_interrupt_count == 0
++                && (self.obs_encoder_kinds & 4) == 0
++                && !self.obs_wrote_non_attachment
++                && !self.obs_read_attachment_alias
++                && !self.obs_triggered_shadow_or_over
++                && !has_over_target;
++            let mut att = [crate::counters::FusionAttachment::default(); 10];
++            let mut dontcare_stores: u64 = 0;
++            for (i, slot) in self.pass.colors.iter().enumerate() {
++                if i < 8 {
++                    if let Some(t) = slot.as_ref() {
++                        att[i] = t.obs_fusion_attachment(self.obs_store_overrides[i]);
++                        if att[i].store_action == 0 {
++                            dontcare_stores += 1;
++                        }
++                    }
++                }
++            }
++            if let Some(t) = self.pass.depth.as_ref() {
++                att[8] = t.obs_fusion_attachment(self.obs_store_overrides[8]);
++                if att[8].store_action == 0 {
++                    dontcare_stores += 1;
++                }
++            }
++            if let Some(t) = self.pass.stencil.as_ref() {
++                att[9] = t.obs_fusion_attachment(self.obs_store_overrides[9]);
++                if att[9].store_action == 0 {
++                    dontcare_stores += 1;
++                }
++            }
++            core.counters.note_pf_dontcare_stores(dontcare_stores);
++            let summary = crate::counters::FusionEncoderSummary {
++                body_safe,
++                area: self.pass.area,
++                layers: self.pass.layers,
++                att,
++            };
++            if let Some(prev) = building.prev_render.as_ref() {
++                obs_fusible = core.counters.note_pf_adjacent(prev, &summary);
++            }
++            building.prev_render = Some(summary);
+         }
+         let later = [memory_barrier(Reach::Commands)];
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+@@ -3603,12 +3762,35 @@ impl RenderCommandEncoder {
+             );
+         }
+         let device = &core.device;
++        if core.counters.phase1 {
++            let mut flags = self.obs_pass_flags;
++            if self.obs_pass_draws == 0 {
++                flags |= 0x20; // PASS_EMPTY
++            }
++            if obs_fusible {
++                flags |= 0x40; // FUSIBLE_WITH_PREV_ENCODER
++            }
++            let tag = crate::counters::Phase1CorrTag {
++                pid: core.counters.pid,
++                proc_role: core.counters.proc_role,
++                cb_seq: building.cb_seq,
++                encoder_seq: self.obs_encoder_seq,
++                resumed_pass_idx: self.obs_resumed_pass_idx,
++                m2v_flags: flags,
++                scene_id: building.obs5_scene_id,
++                frame_id: building.obs5_frame_id,
++            };
++            core.counters.call_turnip_pass_tag(Some(&tag));
++        }
+         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
+         // into while the encoder holds it, and keeps the query's pool until it retires.
+         unsafe {
+             self.results.end(device, self.command);
+             device.cmd_end_rendering(self.command);
+         }
++        if core.counters.phase1 {
++            core.counters.call_turnip_pass_tag(None);
++        }
+         self.copy_results(&mut building);
+         if self.pass.resolving {
+             for _ in self.pass.resolves() {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f581ccdff..2cdaeb6ab 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2725,8 +2725,15 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+             // raises its semaphore;
+             // the queue is held.
++            if core.counters.phase1 {
++                let seq = core.counters.next_submit_seq();
++                core.counters.call_turnip_submit_seq(seq);
++            }
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
++            if core.counters.phase1 {
++                core.counters.call_turnip_submit_seq(0);
++            }
+             let nanos = times::host_time().saturating_sub(began);
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f0f2cf02a..91f65631b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5829,6 +5829,33 @@ pub(crate) trait TextureObject {
+             .subresource_range(whole(image.aspects))
+     }
+ 
++    /// Texture object identity (independent of over-buffer aliasing) for OBS-5 pass-fusion matching.
++    fn obs_texture_id(&self) -> u32 {
++        self.object().id
++    }
++
++    /// Whether this texture uses a copied staging image over a buffer (`Form::Copied`).
++    fn obs_is_over_copied(&self) -> bool {
++        self.object().named.as_ref().is_some_and(|n| matches!(n.form, Form::Copied(_)))
++    }
++
++    /// Exact backing byte range (`Span`) for alias detection (over-buffer or heap texture).
++    fn obs_span(&self) -> Option<crate::over::Span> {
++        let obj = self.object();
++        if let Some(named) = &obj.named {
++            return Some(named.buffer.span());
++        }
++        let img = obj.image_of()?;
++        match &img._under {
++            Some(Under::Heap { block, at }) => Some(crate::over::Span {
++                block: block.memory.id,
++                start: *at,
++                end: at.saturating_add(img.bytes),
++            }),
++            _ => None,
++        }
++    }
++
+     /// Its id as bytes, which a pass's attachments and the copies over buffers name it by: a
+     /// texture over a buffer in place's is the buffer's, as the two are the same bytes and a use
+     /// of either is a use of both.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index fc99334f4..e8bd94e0d 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5922,6 +5922,7 @@ method	metal2vulkan-runtime::CommandBuffer::kernel_end_time	pub fn kernel_end_ti
+ method	metal2vulkan-runtime::CommandBuffer::kernel_start_time	pub fn kernel_start_time(&self) -> u64
+ method	metal2vulkan-runtime::CommandBuffer::present_drawable	pub unsafe fn present_drawable(&self, drawable: &Texture, ready: vk::Semaphore) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
++method	metal2vulkan-runtime::CommandBuffer::set_obs5_context	pub fn set_obs5_context(&self, scene_id: u32, frame_id: u32)
+ method	metal2vulkan-runtime::CommandBuffer::status	pub fn status(&self) -> CommandBufferStatus
+ method	metal2vulkan-runtime::CommandBuffer::wait_until_completed	pub fn wait_until_completed(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::wait_until_scheduled	pub fn wait_until_scheduled(&self) -> Result<(), Error>
+@@ -5971,7 +5972,10 @@ method	metal2vulkan-runtime::ComputePipelineState::thread_execution_width	pub fn
+ method	metal2vulkan-runtime::Counters::gauges	pub fn gauges(&self) -> Gauges
+ method	metal2vulkan-runtime::Counters::metrics	pub fn metrics(&self) -> Metrics
+ method	metal2vulkan-runtime::Counters::over_copy_kinds	pub fn over_copy_kinds(&self, from: usize) -> Vec<OverCopyKind>
++method	metal2vulkan-runtime::Counters::phase1_pf_snapshot	pub fn phase1_pf_snapshot(&self) -> Option<[u64; 12]>
++method	metal2vulkan-runtime::Counters::phase1_runtime_extras	pub fn phase1_runtime_extras(&self) -> [u64; 2]
+ method	metal2vulkan-runtime::Counters::phase1_snapshot	pub fn phase1_snapshot(&self) -> Option<[u64; 63]>
++method	metal2vulkan-runtime::Counters::set_phase1_turnip_hooks	pub unsafe fn set_phase1_turnip_hooks(&self, set_pass_tag: Option<unsafe extern "C" fn(*const std::ffi::c_void)>, set_submit_seq: Option<unsafe extern "C" fn(u64)>)
+ method	metal2vulkan-runtime::Counters::variant_makes	pub fn variant_makes(&self, from: u64) -> Vec<VariantMake>
+ method	metal2vulkan-runtime::DepthStencilState::descriptor	pub fn descriptor(&self) -> &DepthStencilDescriptor
+ method	metal2vulkan-runtime::DepthStencilState::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>

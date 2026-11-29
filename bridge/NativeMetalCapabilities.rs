@@ -67,6 +67,17 @@ pub const PRIVATE_FLAGS: &[&str] = &[
 /// linear image takes it, else its copy (`check_over`). Linear textures over buffers keep the device's linear alignment.
 pub const IOSURFACE_ROW_ALIGNMENT: u64 = 16;
 
+/// Controls whether macOS GPU families (Mac1=2001, Mac2=2002, Common3=3003) are advertised.
+/// Enabled by default; set `METAL2VULKAN_MAC_FAMILY=0` (boot-arg `m2v-mac-family=0`) to withhold.
+pub fn mac_family_enabled() -> bool {
+    !matches!(std::env::var("METAL2VULKAN_MAC_FAMILY").as_deref(), Ok("0"))
+}
+
+pub fn supports_family(arg: u64, mac_family: bool) -> bool {
+    [1001, 1002, 1003, 3001, 3002].contains(&arg)
+        || (mac_family && [2001, 2002, 3003].contains(&arg))
+}
+
 /// The answers that need no device.
 pub fn fixed_answer(selector: &str) -> Option<u64> {
     match selector {
@@ -178,8 +189,8 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> 
             metal2vulkan::metal::TextureWriteRoundingMode::from_raw(arg).is_ok() as u64
         }
         "supportsVertexAmplificationCount:" => (arg == 1) as u64,
-        // Keep the frontend's existing OS compatibility families. No higher family is inferred from the Vulkan floor.
-        "supportsFamily:" => [1001, 1002, 1003, 3001, 3002].contains(&arg) as u64,
+        // Keep the frontend's existing OS compatibility families, plus Mac1/Mac2/Common3 when enabled (m2v-mac-family=1).
+        "supportsFamily:" => supports_family(arg, mac_family_enabled()) as u64,
         "isFramebufferReadSupported" => 1,
         "isRGB10A2GammaSupported"
         | "supportsMemorylessRenderTargets"
@@ -223,6 +234,21 @@ mod tests {
             "minimumLinearTextureAlignmentForPixelFormat:",
         ] {
             assert_eq!(fixed_answer(linear), None, "{linear}");
+        }
+    }
+
+    #[test]
+    fn mac_family_toggle_controls_mac_and_common3_families() {
+        for base in [1001, 1002, 1003, 3001, 3002] {
+            assert!(supports_family(base, false), "base family {base}");
+            assert!(supports_family(base, true), "base family {base}");
+        }
+        for mac in [2001, 2002, 3003] {
+            assert!(!supports_family(mac, false), "mac family {mac} withheld");
+            assert!(supports_family(mac, true), "mac family {mac} enabled");
+        }
+        for unsupported in [1004, 1005, 1009, 5001] {
+            assert!(!supports_family(unsupported, true), "family {unsupported} must stay off");
         }
     }
 

@@ -363,6 +363,19 @@ impl Buffer {
             .and_then(|p| NonNull::new(p as *mut u8))
             .or_else(|| self.raw.contents())
     }
+    /// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) on an imported host buffer.
+    ///
+    /// # Safety
+    /// `seed_fn(context)` must be thread-safe and `context` must outlive the buffer's import release callback.
+    pub unsafe fn set_surface_seed_source(
+        &self,
+        seed_fn: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        context: *const std::ffi::c_void,
+    ) {
+        // SAFETY: forwarded to runtime with the same contract.
+        unsafe { self.raw.set_surface_seed_source(seed_fn, context) }
+    }
+
     pub fn resource_options(&self) -> ResourceOptions {
         self.options
     }
