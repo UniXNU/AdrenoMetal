@@ -85,7 +85,14 @@ impl TextureDescriptor {
         d.mipmap_level_count = narrow(self.mipmap_level_count)?;
         d.sample_count = narrow(self.sample_count)?;
         d.array_length = narrow(self.array_length)?;
-        d.usage = self.usage;
+        d.usage = if metal2vulkan::metal::format::block_extent(self.pixel_format).is_some()
+            && self.usage.contains(TextureUsage::SHADER_READ)
+            && !self.usage.contains(TextureUsage::SHADER_WRITE) {
+            // Unity's common texture allocator adds RenderTarget even to ASTC assets.
+            // Keep its Metal metadata, but make only the native compressed sampling image.
+            // Actual attachment use is refused by the runtime descriptor's usage check.
+            self.usage & (TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW)
+        } else { self.usage };
         d.swizzle = self.swizzle;
         // Upstream runtime v2 refuses StorageMode::Memoryless (Gap::MemorylessTexture).
         // Back memoryless descriptors with pooled Private storage while preserving Memoryless
@@ -118,6 +125,7 @@ impl Deref for Texture {
     }
 }
 impl Texture {
+
     pub(crate) fn placed(
         raw: rt::Texture,
         descriptor: TextureDescriptor,
@@ -464,6 +472,46 @@ pub(crate) fn texture_needs_index(pixel_format: PixelFormat, usage: TextureUsage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_assets_keep_metadata_but_omit_unusable_attachment_allocation() {
+        for format in [PixelFormat::ASTC6x6LDR, PixelFormat::ASTC6x6SRGB, PixelFormat::BC1RGBA] {
+            let mut d = TextureDescriptor::texture_2d(format, 32, 32, false);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW;
+            let runtime = d.runtime().unwrap();
+            assert_eq!(runtime.usage, TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
+            assert!(d.usage.contains(TextureUsage::RENDER_TARGET));
+            d.usage |= TextureUsage::SHADER_WRITE;
+            assert_eq!(d.runtime().unwrap().usage, d.usage);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device supporting BC1"]
+    fn gpu_compressed_sampling_asset_preserves_block_bytes_and_refuses_real_attachment_use() {
+        let cache = std::env::temp_dir().join(format!("nmb-compressed-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let (device, registry) = crate::open(c"libvulkan.so.1",
+            &std::ffi::CString::new(cache.to_str().unwrap()).unwrap()).unwrap();
+        let mut d = TextureDescriptor::texture_2d(PixelFormat::BC1RGBA, 8, 8, false);
+        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let texture = Texture::allocate(&device, &d).unwrap();
+        assert_eq!(texture.usage(), d.usage);
+        assert_eq!((&*texture).descriptor().usage, TextureUsage::SHADER_READ);
+        let region = rt::Region {origin:[0;3],size:[8,8,1]};
+        let bytes:Vec<u8> = (0..32).map(|i| (i*7+3) as u8).collect();
+        texture.replace_region(region,0,0,rt::HostBytes::from(&bytes[..]),16,32).unwrap();
+        let mut read=vec![0u8;32];
+        texture.get_bytes(&mut read,16,32,region,0,0).unwrap();
+        assert_eq!(read,bytes);
+        let queue=device.new_command_queue(4).unwrap();
+        let command=queue.command_buffer().unwrap();
+        let mut pass=rt::RenderPassDescriptor::default();
+        pass.color_attachments[0].texture=Some((*texture).clone());
+        assert!(command.render_command_encoder(&pass).is_err());
+        drop((command,pass,queue,texture,registry,device));
+        let _=std::fs::remove_dir_all(cache);
+    }
 
     #[test]
     fn memoryless_descriptor_maps_to_private_runtime_storage() {

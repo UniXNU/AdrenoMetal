@@ -29,3 +29,5 @@ Host regression tests cover descriptor-index exhaustion and retirement, completi
 End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
 
 Releasing an enqueued, uncommitted frontend command buffer discards its runtime FIFO reservation. Committed work and callbacks keep their ordering. Runtime patch 0090 covers 128 repeated reservations and an already-committed follower behind an abandoned head.
+
+Compressed sampling assets retain Metal usage metadata while omitting an unusable RenderTarget allocation flag when ShaderWrite is absent. Actual compressed attachment use is refused. Runtime patch 0091 limits Unknown compressed usage to sampling and format views; regressions cover BC1 block-byte round trips and real attachment refusal.
