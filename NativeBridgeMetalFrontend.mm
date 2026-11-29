@@ -1266,6 +1266,7 @@ static void waitForResource(id resource);
 @property(nonatomic) NSUInteger surfacePlane;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
+@property(nonatomic) NSUInteger parentRelativeLevel,parentRelativeSlice;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
 @property(nonatomic) NSUInteger heapOffset;
 @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
@@ -1679,12 +1680,16 @@ NB_RESOURCE_SPI
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+ NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
+ return (id<MTLTexture>)v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+ NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
+ return (id<MTLTexture>)v;
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
@@ -2491,7 +2496,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 - (void)watchTexture:(NBTexture *)texture;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
-@property(nonatomic) BOOL schedulingDelivered;
+@property(nonatomic) BOOL schedulingDelivered,completionDelivered;
 // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
 // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
 @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
@@ -4968,8 +4973,29 @@ static char kUserDictionaryKey;
   (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
  return (id<MTLRenderCommandEncoder>)encoder;
 }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+ if(!block)return;
+ MTLCommandBufferHandler copy=[block copy];
+ bool already=false;
+ @synchronized(self){
+  if(_schedulingDelivered)already=true;
+  else [_scheduledHandlers addObject:copy];
+ }
+ if(already)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+ if(!block)return;
+ MTLCommandBufferHandler copy=[block copy];
+ bool already=false;
+ @synchronized(self){
+  if(_completionDelivered)already=true;
+  else [_completedHandlers addObject:copy];
+ }
+ if(already){
+  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+  dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
+ }
+}
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
 - (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
@@ -4998,17 +5024,17 @@ static char kUserDictionaryKey;
   CommitRecord &r=gCommitRing[self.commitIndex%32];
   if(r.index==self.commitIndex)r.scheduledUs=took;
  }
- NSArray *handlers;
+ NSArray *handlers=nil;
+ bool leave=false;
  @synchronized(self){
-  _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
  }
- void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_schedulingHandlers);
- };
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
- run();
+ if(leave){
+  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+  dispatch_group_leave(self->_schedulingHandlers);
+ }
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
@@ -5054,11 +5080,23 @@ static char kUserDictionaryKey;
   NmbCommandBuffer *handle=_handle;_handle=nullptr;
   nmb_command_buffer_release(handle);
  }
+ NSArray *scheduledHandlers=nil;
+ bool leaveScheduling=false;
  NSArray *completedHandlers;
  @synchronized(self){
-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
+  // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
+  // fails with MTLCommandBufferStatusError: ANGLE Metal (Electron/QQ) advances mScheduledSerial inside
+  // addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
+  if(!_schedulingDelivered){
+   _schedulingDelivered=YES;leaveScheduling=true;
+   scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  }
+  _completionDelivered=YES;
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+ }
+ if(leaveScheduling){
+  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
+  dispatch_group_leave(self->_schedulingHandlers);
  }
  if(!watched.empty()) {
   // A command buffer refused before its commit never hashed its sources.
