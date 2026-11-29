@@ -1,0 +1,57 @@
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 17f13ae..93fa06e 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -975,7 +975,7 @@ impl Pass {
+             None => None,
+         };
+         let s = &d.stencil_attachment;
+-        let stencil = match &s.texture {
++        let mut stencil = match &s.texture {
+             Some(texture) => {
+                 mine(texture)?;
+                 let pf = texture.descriptor().pixel_format;
+@@ -1030,7 +1030,16 @@ impl Pass {
+             }
+             None => None,
+         };
+-        if let (Some(depth), Some(stencil)) = (&depth, &stencil) {
++        if let (Some(depth), Some(stencil)) = (&depth, &mut stencil) {
++            if depth.attachment.image == stencil.attachment.image
++                && depth.attachment.format == stencil.attachment.format
++                && depth.attachment.level == stencil.attachment.level
++                && depth.attachment.layer == stencil.attachment.layer
++                && depth.attachment.layers == stencil.attachment.layers {
++                // Both targets retain the combined image. Bind one combined-format
++                // attachment view for both aspects (VkRenderingInfo 06085).
++                stencil.attachment.view=depth.attachment.view;
++            }
+             if depth.attachment.view != stencil.attachment.view {
+                 return Err(gap(RenderPassKind::DepthStencilViews));
+             }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 60d8074..1c622b7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4982,7 +4982,10 @@ impl Texture {
+         // the sRGB sibling and a combined format's stencil, and plain Metal makes it of any format
+         // the usage would view: such a view is made where its Vulkan format is the image's own.
+         let flagged = p.usage.is_empty() || p.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW);
+-        if !formats::views_with_usage(p.pixel_format, pixel_format) {
++        let depth_aspect = inner.imaged().format == vk::Format::D32_SFLOAT_S8_UINT
++            && matches!(p.pixel_format,PixelFormat::Depth32FloatStencil8|PixelFormat::Depth32Float)
++            && pixel_format == PixelFormat::Depth32Float;
++        if !depth_aspect && !formats::views_with_usage(p.pixel_format, pixel_format) {
+             return refused();
+         }
+         let own_format_only =
+@@ -5038,6 +5041,9 @@ impl Texture {
+         let (shape, usage) = checked(&d)?;
+         let mut plan = form(&inner.core, &d, usage)?;
+         let image = inner.imaged();
++        // The logical D32 aspect has D32 copy units and sampling type, while its
++        // Vulkan view retains the parent's combined format and selects DEPTH.
++        if depth_aspect {plan.format=image.format;}
+         if own_format_only && plan.format != image.format {
+             return refused();
+         }

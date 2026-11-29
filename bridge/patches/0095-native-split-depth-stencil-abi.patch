@@ -1,0 +1,161 @@
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 33bce43..e8f0e93 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -291,6 +291,9 @@ pub(crate) fn want_dynamic_feedback_loop(
+ 
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
++pub(crate) type CheckNativeSplitDS = unsafe extern "system" fn(vk::Device, *const vk::RenderingInfo<'_>) -> u32;
++pub(crate) type BeginNativeSplitDS = unsafe extern "system" fn(vk::CommandBuffer, *const vk::RenderingInfo<'_>);
++
+ pub(crate) struct Core {
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+@@ -317,6 +320,9 @@ pub(crate) struct Core {
+     pub(crate) feedback_loop: bool,
+     /// Opt-in depth/stencil native feedback comparison; shadows remain the default.
+     pub(crate) depth_feedback: bool,
++    /// Explicit driver-private ABI. Never passed to ordinary Vulkan calls.
++    pub(crate) native_split_ds: Option<(CheckNativeSplitDS, BeginNativeSplitDS)>,
++    pub(crate) native_split_begins: Arc<std::sync::atomic::AtomicU64>,
+     /// `vkCmdSetAttachmentFeedbackLoopEnableEXT` when `VK_EXT_attachment_feedback_loop_dynamic_state`
+     /// is enabled; `None` falls back to static `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`.
+     pub(crate) feedback_loop_dynamic: Option<CmdSetAttachmentFeedbackLoopEnableEXT>,
+@@ -817,6 +823,15 @@ impl Device {
+         } else {
+             None
+         };
++        let native_split_ds = if std::env::var("NATIVE_METAL_DS_NATIVE").as_deref()==Ok("1") {
++            // SAFETY: both exact versioned names define their signatures in the bundled driver.
++            let check=unsafe {(vk_instance.fp_v1_0().get_device_proc_addr)(device.handle(),c"tuCheckNativeSplitDSV1".as_ptr())};
++            let begin=unsafe {(vk_instance.fp_v1_0().get_device_proc_addr)(device.handle(),c"tuCmdBeginNativeSplitDSV1".as_ptr())};
++            match (check,begin) {
++                (Some(check),Some(begin))=>Some(unsafe {(std::mem::transmute::<unsafe extern "system" fn(),CheckNativeSplitDS>(check),std::mem::transmute::<unsafe extern "system" fn(),BeginNativeSplitDS>(begin))}),
++                _=>None,
++            }
++        } else {None};
+         let mut vulkan11 = vk::PhysicalDeviceVulkan11Properties::default();
+         let mut vulkan12 = vk::PhysicalDeviceVulkan12Properties::default();
+         let mut vulkan13 = vk::PhysicalDeviceVulkan13Properties::default();
+@@ -985,6 +1000,8 @@ impl Device {
+             depth_feedback: capabilities.feedback_loop
+                 && std::env::var("NATIVE_METAL_DS_FEEDBACK").as_deref() == Ok("1"),
+             feedback_loop_dynamic,
++            native_split_ds,
++            native_split_begins: Default::default(),
+             fb_inpass,
+             fault,
+             indirect,
+@@ -1162,6 +1179,11 @@ impl Device {
+     /// No Metal counterpart: the Vulkan handles, for the consumer's swapchain and presents. The
+     /// runtime keeps owning them; the consumer destroys none of them, and destroys whatever it
+     /// makes with them before the device is torn down.
++    /// Whether the bundled driver's versioned native split-depth/stencil ABI is selected.
++    pub fn native_split_depth_stencil_enabled(&self)->bool {self.shared.core.native_split_ds.is_some()}
++    /// Actual calls to the selected driver-private native split render command.
++    pub fn native_split_depth_stencil_begins(&self)->u64 {self.shared.core.native_split_begins.load(std::sync::atomic::Ordering::Relaxed)}
++
+     pub fn raw(&self) -> RawDevice<'_> {
+         let core = &self.shared.core;
+         RawDevice {
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 93fa06e..4697b04 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -694,6 +694,7 @@ pub(crate) struct Pass {
+     /// Whether any attachment resolves: a pass that resolves nothing walks no resolve as its
+     /// encoder begins and ends ([`Pass::resolves`]).
+     pub(crate) resolving: bool,
++    pub(crate) native_split: Option<(crate::device::BeginNativeSplitDS,Arc<std::sync::atomic::AtomicU64>)>,
+ }
+ 
+ #[cfg(test)]
+@@ -716,6 +717,7 @@ impl Pass {
+             samples: vk::SampleCountFlags::empty(),
+             layers: 1,
+             resolving: false,
++            native_split: None,
+         }
+     }
+ 
+@@ -724,7 +726,7 @@ impl Pass {
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+         #[cfg(test)]
+         TARGET_WALKS.with(|walks| walks.set(walks.get() + 1));
+-        let stencil = self.stencil.as_ref().filter(|_| self.depth.is_none());
++        let stencil = self.stencil.as_ref().filter(|s| self.depth.as_ref().is_none_or(|d|d.attachment.image!=s.attachment.image));
+         (self.colors.iter().flatten())
+             .chain(&self.depth)
+             .chain(stencil)
+@@ -798,7 +800,7 @@ impl Pass {
+         // resolve is a view of one level and the pass's layers of its image, at most the device's
+         // `maxFramebufferLayers` (`Pass::check`), and a depth and a stencil attachment both set are
+         // one view.
+-        unsafe { device.cmd_begin_rendering(command, &info) };
++        unsafe {match &self.native_split {Some((begin,count))=>{count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);begin(command,&info)},None=>device.cmd_begin_rendering(command,&info)}};
+     }
+ 
+     pub(crate) unsafe fn begin_timed(
+@@ -1040,7 +1042,7 @@ impl Pass {
+                 // attachment view for both aspects (VkRenderingInfo 06085).
+                 stencil.attachment.view=depth.attachment.view;
+             }
+-            if depth.attachment.view != stencil.attachment.view {
++            if depth.attachment.view != stencil.attachment.view && core.native_split_ds.is_none() {
+                 return Err(gap(RenderPassKind::DepthStencilViews));
+             }
+             // One view's two aspects resolve as the device pairs them
+@@ -1069,6 +1071,7 @@ impl Pass {
+             samples: vk::SampleCountFlags::empty(),
+             layers,
+             resolving: any_resolve,
++            native_split: None,
+         };
+         let colors = pass.colors.iter().flatten();
+         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
+@@ -1127,6 +1130,22 @@ impl Pass {
+             pass.area[axis] = area;
+             pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
+         }
++        if let (Some(depth),Some(stencil))=(&pass.depth,&pass.stencil) {
++            if depth.attachment.view!=stencil.attachment.view {
++                let Some((check,begin))=core.native_split_ds else{return Err(gap(RenderPassKind::DepthStencilViews))};
++                let di=depth.info(false);let si=stencil.info(false);
++                let info=vk::RenderingInfo::default().layer_count(pass.layers)
++                    .render_area(vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width:pass.reach[0],height:pass.reach[1]}})
++                    .depth_attachment(&di).stencil_attachment(&si);
++                // SAFETY: query records no work; both source views and the device live here.
++                if pass.resolving || unsafe {check(core.device.handle(),&info)}!=1 {return Err(gap(RenderPassKind::DepthStencilViews));}
++                pass.native_split=Some((begin,core.native_split_begins.clone()));
++                // Existing bridge pipelines normalize the physical DS render signature.
++                // Actual images, views, aspects and barrier ranges keep their identities.
++                pass.depth.as_mut().unwrap().attachment.format=vk::Format::D32_SFLOAT_S8_UINT;
++                pass.stencil.as_mut().unwrap().attachment.format=vk::Format::D32_SFLOAT_S8_UINT;
++            }
++        }
+         Ok(pass)
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 0958140..475cb17 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1632,7 +1632,7 @@ fn begin_inner(
+     };
+     // OPT-PF Part A fast path: reuse E1's open `vkCmdBeginRendering` when strictly compatible.
+     if building.deferred_rendering.is_some() {
+-        let pf_enabled = pass_fusion_enabled();
++        let pf_enabled = pass_fusion_enabled() && pass.native_split.is_none();
+         let next_spec = pf_pass_spec(&pass, &[None; 10]);
+         let can_fuse = {
+             let prev_spec = building
+@@ -5064,7 +5064,7 @@ impl RenderCommandEncoder {
+         }
+         obs_fusible |= self.pf_obs_fusible;
+         let dontcare_mask = compute_dontcare_mask(&self.pass, &self.obs_store_overrides);
+-        let pf_enabled = pass_fusion_enabled();
++        let pf_enabled = pass_fusion_enabled() && self.pass.native_split.is_none();
+         if pf_enabled {
+             let spec = pf_pass_spec(&self.pass, &self.obs_store_overrides);
+             let end_cond = PfEndConditions {

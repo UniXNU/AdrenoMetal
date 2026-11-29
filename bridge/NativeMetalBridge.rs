@@ -35,6 +35,11 @@ pub mod archive;
 #[path = "NativeMetalPipelines.rs"]
 pub mod pipelines;
 
+#[path = "NativeMetalDepthStencil.rs"]
+pub mod depth_stencil;
+#[path = "NativeMetalSplitDS.rs"]
+pub mod split_ds;
+
 #[path = "NativeMetalCapabilities.rs"]
 pub mod capabilities;
 
