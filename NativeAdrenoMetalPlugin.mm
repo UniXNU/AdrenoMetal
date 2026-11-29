@@ -407,6 +407,8 @@ static id deviceForPort(unsigned port) {
             || requestedFlag("NativeAdrenoMetal.ds-shared-disabled");
         const bool dsShared = bootArgSet("m2v-ds-shared=1") || requestedFlag("NativeAdrenoMetal.ds-shared");
         setenv("NATIVE_METAL_DS_SHARED", !dsSharedOff && dsShared ? "1" : "0", 1);
+        const bool dsNative = bootArgSet("m2v-ds-native=1") || requestedFlag("NativeAdrenoMetal.ds-native");
+        setenv("NATIVE_METAL_DS_NATIVE",dsNative ? "1" : "0",1);
         const bool dsFeedback = bootArgSet("m2v-ds-feedback=1")
             || requestedFlag("NativeAdrenoMetal.ds-feedback");
         setenv("NATIVE_METAL_DS_FEEDBACK", dsFeedback ? "1" : "0", 1);

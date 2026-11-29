@@ -37,3 +37,5 @@ Separate D32 and S8 attachments use a bounded per-queue D32S8 scratch with GPU p
 Copy pruning and same-command-buffer continuations preserve aspect, rounded regions, late StoreAction and encoder/event/commit observations. Native depth feedback is an independent opt-in comparison. Fixed-workload copy counts describe the host regression; Uke frame-time gains remain unmeasured.
 
 Shared D32/S8 placement is opt-in in this upstream draft. The first paired use selects common D32S8 storage, preserving fixed identities after GPU/view/argument use. Host tests compare exact pixels with normal combined attachments. Uke C owner saw no clear subjective change; full-scene hit rates were not measured.
+
+The native split DS draft requires the paired Turnip private ABI and runtime patch 0095. It remains opt-in. Hardware qualification is available through split_ds::probe, without automatic GPU work during ordinary device creation. D owner reported smoother gameplay; a readable private-begin/pixel probe result and full-scene fallback counts are still missing.
