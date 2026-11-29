@@ -541,16 +541,52 @@ int main() {
         [cb waitUntilCompleted];
         CHECK(cb.status == MTLCommandBufferStatusCompleted, "valid CB completed cleanly");
 
-        // 5. Negative refusal checks: invalid blit option, foreign indirect buffer, nil vertex texture array
+        // 5. Negative refusal checks + QQ ANGLE sync contract (scheduled handlers MUST fire before completed handlers even on error)
         id<MTLCommandBuffer> cbBad1 = [q1 commandBuffer];
+        std::atomic<int> badSchedOrder{0}, badCompOrder{0}, badSeq{0};
+        auto *pSched = &badSchedOrder;
+        auto *pComp = &badCompOrder;
+        auto *pSeq = &badSeq;
+        [cbBad1 addScheduledHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            pSched->store(pSeq->fetch_add(1) + 1);
+        }];
+        [cbBad1 addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            pComp->store(pSeq->fetch_add(1) + 1);
+        }];
         id<MTLBlitCommandEncoder> bBad = [cbBad1 blitCommandEncoder];
         [bBad copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:64
                   sourceSize:MTLSizeMake(4, 4, 1) toTexture:tex destinationSlice:0 destinationLevel:0
            destinationOrigin:MTLOriginMake(0, 0, 0) options:(MTLBlitOption)3];
         [bBad endEncoding];
         [cbBad1 commit];
+        [cbBad1 waitUntilScheduled];
         [cbBad1 waitUntilCompleted];
         CHECK(cbBad1.status == MTLCommandBufferStatusError, "invalid blit option bitmask refused");
+        CHECK(badSchedOrder.load() == 1 && badCompOrder.load() == 2, "failed CB delivered scheduled handler strictly before completed handler");
+
+        // Late handlers registered after error completion must also fire without hanging
+        dispatch_semaphore_t lateSchedSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t lateCompSem = dispatch_semaphore_create(0);
+        [cbBad1 addScheduledHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_semaphore_signal(lateSchedSem); }];
+        [cbBad1 addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_semaphore_signal(lateCompSem); }];
+        CHECK(dispatch_semaphore_wait(lateSchedSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0, "late scheduled handler fired after error CB");
+        CHECK(dispatch_semaphore_wait(lateCompSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0, "late completed handler fired after error CB");
+
+        // NBTexture parentRelativeLevel / parentRelativeSlice on texture view
+        MTLTextureDescriptor *tdMip = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        tdMip.textureType = MTLTextureType2DArray;
+        tdMip.arrayLength = 4;
+        tdMip.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> texArr = [dev newTextureWithDescriptor:tdMip];
+        CHECK(texArr != nil, "mip array texture created");
+        id<MTLTexture> texView = [texArr newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(2, 1)
+                                                                slices:NSMakeRange(3, 1)];
+        CHECK(texView != nil, "texture view created");
+        CHECK(texView.parentRelativeLevel == 2 && texView.parentRelativeSlice == 3, "NBTexture parentRelativeLevel/Slice match view range");
 
         id<MTLCommandBuffer> cbBad2 = [q1 commandBuffer];
         id<MTLRenderCommandEncoder> rBad = [cbBad2 renderCommandEncoderWithDescriptor:rpd];

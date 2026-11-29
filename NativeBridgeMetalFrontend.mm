@@ -3414,7 +3414,8 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
- if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets)) {
+ static constexpr MTLBarrierScope kRenderTargetsScope=static_cast<MTLBarrierScope>(1u<<2);
+ if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|kRenderTargetsScope)) {
   [self.commandBuffer refuse:@"invalid barrier scope"];return;
  }
  [self barrierAfter:after before:before];
