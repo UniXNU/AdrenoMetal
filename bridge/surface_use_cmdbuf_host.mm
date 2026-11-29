@@ -395,6 +395,10 @@ bool nmb_blit_copy_buffer(NmbEncoder *, NmbBuffer *source, uint64_t source_offse
 bool nmb_blit_fill_buffer(NmbEncoder *, NmbBuffer *, uint64_t start, uint64_t end, uint8_t value) { return true; }
 bool nmb_blit_buffer_to_texture(NmbEncoder *, NmbBuffer *source, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image, const uint64_t size[3], NmbTexture *destination, uint64_t slice, uint64_t level, const uint64_t origin[3]) { return true; }
 bool nmb_blit_texture_to_buffer(NmbEncoder *, NmbTexture *source, uint64_t slice, uint64_t level, const uint64_t origin[3], const uint64_t size[3], NmbBuffer *destination, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image) { return true; }
+bool nmb_render_draw_indirect(NmbEncoder *, uint64_t, NmbBuffer *, uint64_t) { return true; }
+bool nmb_render_draw_indexed_indirect(NmbEncoder *, uint64_t, uint64_t, NmbBuffer *, uint64_t, NmbBuffer *, uint64_t) { return true; }
+bool nmb_blit_buffer_to_texture_options(NmbEncoder *, NmbBuffer *, uint64_t, uint64_t, uint64_t, const uint64_t[3], NmbTexture *, uint64_t, uint64_t, const uint64_t[3], uint64_t) { return true; }
+bool nmb_blit_texture_to_buffer_options(NmbEncoder *, NmbTexture *, uint64_t, uint64_t, const uint64_t[3], const uint64_t[3], NmbBuffer *, uint64_t, uint64_t, uint64_t, uint64_t) { return true; }
 bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *) { return true; }
 } // extern "C"
 

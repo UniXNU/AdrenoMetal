@@ -18,7 +18,7 @@ use metal2vulkan::pipeline::{
     TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    BlitCommandEncoder, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+    BlitCommandEncoder, BlitOption, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
     DepthStencilState, Device, Event, Fence, LoadAction,
     Region, RenderCommandEncoder, RenderPassDescriptor, Resource as RuntimeResource, ResourceUsage,
     SamplerState, ScissorRect, SharedEvent, StoreAction, Viewport, VisibilityResultMode,
@@ -3447,6 +3447,38 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                           -> bool {
+    guard(false, || {
+        render(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+                                                  &*get(indirect)?.0.live()?, indirect_offset)
+            .map_err(e("indirect draw"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, primitive: u64, index_type: u64, indices: *mut NmbBuffer,
+                                                   index_offset: u64, indirect: *mut NmbBuffer, indirect_offset: u64) -> bool {
+    guard(false, || {
+        let idx = get(indices)?.0.live()?;
+        let ind = get(indirect)?.0.live()?;
+        render(encoder)?.draw_indexed_primitives_indirect(
+            raw::<PrimitiveType>(primitive, "primitive")?,
+            metal2vulkan_runtime::IndexBuffer {
+                index_type: raw::<IndexType>(index_type, "index type")?,
+                buffer: &*idx,
+                offset: index_offset,
+            },
+            &*ind,
+            indirect_offset,
+        ).map_err(e("indexed indirect draw"))?;
+        Ok(true)
+    })
+}
+
 /// `setTessellationFactorBuffer:offset:instanceStride:`; a null buffer unsets it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, instance_stride: u64)
@@ -3539,16 +3571,54 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
     })
 }
 
+fn blit_option(options: u64) -> Result<BlitOption, String> {
+    match options {
+        0 => Ok(BlitOption::None),
+        1 => Ok(BlitOption::DepthFromDepthStencil),
+        2 => Ok(BlitOption::StencilFromDepthStencil),
+        _ => Err(format!("unsupported blit option {options:#x}")),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_buffer_to_texture_options(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
+                                                     bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
+                                                     level: u64, destination_origin: *const u64, options: u64) -> bool {
+    guard(false, || {
+        let option = blit_option(options)?;
+        blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+            option)
+            .map_err(e("buffer to texture"))?;
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *mut NmbBuffer, offset: u64, bytes_per_row: u64,
                                              bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
                                              level: u64, destination_origin: *const u64) -> bool {
+    nmb_blit_buffer_to_texture_options(encoder, source, offset, bytes_per_row, bytes_per_image, extent, destination, slice, level, destination_origin, 0)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nmb_blit_texture_to_buffer_options(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
+                                                     source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
+                                                     bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
     guard(false, || {
-        blit(encoder)?.copy_from_buffer(&*get(source)?.0.live()?,
-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? })
-            .map_err(e("buffer to texture"))?;
+        let option = blit_option(options)?;
+        let use_tag = get(encoder)?.command_buffer_id;
+        let src = get(source)?.0.live()?;
+        src.refresh_ycbcr_for_use(use_tag)?;
+        blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+            option)
+            .map_err(e("texture to buffer"))?;
         Ok(true)
     })
 }
@@ -3558,16 +3628,7 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
 pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *mut NmbTexture, slice: u64, level: u64,
                                              source_origin: *const u64, extent: *const u64, destination: *mut NmbBuffer, offset: u64,
                                              bytes_per_row: u64, bytes_per_image: u64) -> bool {
-    guard(false, || {
-        let use_tag = get(encoder)?.command_buffer_id;
-        let src = get(source)?.0.live()?;
-        src.refresh_ycbcr_for_use(use_tag)?;
-        blit(encoder)?.copy_from_texture_to_buffer(&*src,
-            metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
-            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image })
-            .map_err(e("texture to buffer"))?;
-        Ok(true)
-    })
+    nmb_blit_texture_to_buffer_options(encoder, source, slice, level, source_origin, extent, destination, offset, bytes_per_row, bytes_per_image, 0)
 }
 
 #[unsafe(no_mangle)]
