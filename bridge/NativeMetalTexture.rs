@@ -125,6 +125,11 @@ impl Deref for Texture {
     }
 }
 impl Texture {
+    pub(crate) fn continuation_eligible(&self) -> bool {
+        // Imported/buffer-backed/heap placements can alias storage through another handle.
+        // Owned images and their views are observed at the command-buffer encoder boundaries.
+        self.lease.is_none() && self.backing.0.is_empty() && self.ycbcr.is_none()
+    }
     pub(crate) fn backing_identity(&self) -> usize {
         Arc::as_ptr(&self.backing) as usize
     }
