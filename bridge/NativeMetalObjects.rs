@@ -2545,7 +2545,16 @@ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbComman
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuffer) {
-    release(command_buffer)
+    guard((), || {
+        if !command_buffer.is_null() {
+            // The runtime FIFO retains an explicit enqueue even before commit. Once the
+            // frontend object is gone, remove that reservation so it cannot strand the
+            // queue's later work or consume its bounded command-buffer slots forever.
+            get(command_buffer)?.0.discard_uncommitted();
+            release(command_buffer);
+        }
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
