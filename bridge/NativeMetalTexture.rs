@@ -125,6 +125,9 @@ impl Deref for Texture {
     }
 }
 impl Texture {
+    pub(crate) fn backing_identity(&self) -> usize {
+        Arc::as_ptr(&self.backing) as usize
+    }
 
     pub(crate) fn placed(
         raw: rt::Texture,
