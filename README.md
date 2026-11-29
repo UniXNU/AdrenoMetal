@@ -27,3 +27,13 @@ Binary archives and the read-only system cache populate the runtime cache direct
 Host regression tests cover descriptor-index exhaustion and retirement, completion timeouts, concurrent cache imports, cache ownership checks, heap placement, indirect declarations, texture views and heap retention behind an unsignaled event.
 
 End-to-end macOS 27.3 (`26C5035r`) rendering, live window dragging, zero-copy host-import linear textures and fault-free SMMU/GPU execution have been validated on `sheng` (Adreno 740).
+
+Releasing an enqueued, uncommitted frontend command buffer discards its runtime FIFO reservation. Committed work and callbacks keep their ordering. Runtime patch 0090 covers 128 repeated reservations and an already-committed follower behind an abandoned head.
+
+Compressed sampling assets retain Metal usage metadata while omitting an unusable RenderTarget allocation flag when ShaderWrite is absent. Actual compressed attachment use is refused. Runtime patch 0091 limits Unknown compressed usage to sampling and format views; regressions cover BC1 block-byte round trips and real attachment refusal.
+
+Separate D32 and S8 attachments use a bounded per-queue D32S8 scratch with GPU plane copies. Attachment aliases sample the packed contents. Runtime patch 0092 supports depth/stencil attachment-read shadows and emits separate copy regions for each aspect. Single-sample non-layered passes without resolves are covered; depth/stencil and untouched pixels are checked by GPU-ICD regressions. This correctness series adds no performance defaults or private driver ABI.
+
+Copy pruning and same-command-buffer continuations preserve aspect, rounded regions, late StoreAction and encoder/event/commit observations. Native depth feedback is an independent opt-in comparison. Fixed-workload copy counts describe the host regression; Uke frame-time gains remain unmeasured.
+
+Shared D32/S8 placement is opt-in in this upstream draft. The first paired use selects common D32S8 storage, preserving fixed identities after GPU/view/argument use. Host tests compare exact pixels with normal combined attachments. Uke C owner saw no clear subjective change; full-scene hit rates were not measured.

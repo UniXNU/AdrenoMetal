@@ -75,7 +75,12 @@ pub fn render(
     raw.finish_pipeline()
         .map_err(|e| format!("render pipeline finish: {e:?}"))?;
     Ok(RenderPipelineState {
-        raw,
+        raw,variants: {
+            use metal2vulkan::metal::PixelFormat as P;
+            let needed=descriptor.depth_format==Some(P::Depth32Float)
+                || matches!(descriptor.stencil_format,Some(P::Stencil8|P::X32Stencil8));
+            needed.then(||std::sync::Arc::new(PackedVariants {device:device.clone(),descriptor:descriptor.clone(),states:Default::default()}))
+        },
         ownership: crate::ownership::Ownership::new(held.iter().map(|r| r.owner()).collect()),
     })
 }
@@ -94,11 +99,34 @@ impl std::ops::Deref for ComputePipelineState {
 #[derive(Clone)]
 pub struct RenderPipelineState {
     raw: rt::RenderPipelineState,
+    variants:Option<std::sync::Arc<PackedVariants>>,
     pub(crate) ownership: std::sync::Arc<crate::ownership::Ownership>,
 }
 impl std::ops::Deref for RenderPipelineState {
     type Target = rt::RenderPipelineState;
     fn deref(&self) -> &Self::Target {
         &self.raw
+    }
+}
+
+struct PackedVariants {
+    device:rt::Device,
+    descriptor:RenderPipelineDescriptor,
+    states:std::sync::Mutex<std::collections::HashMap<u8,RenderPipelineState>>,
+}
+impl RenderPipelineState {
+    pub(crate) fn packed_variant(&self,mask:u8)->Result<Option<Self>,String> {
+        use metal2vulkan::metal::PixelFormat as P;
+        let Some(source)=&self.variants else{return Ok(None)};
+        let depth=mask&1!=0 && source.descriptor.depth_format==Some(P::Depth32Float);
+        let stencil=mask&2!=0 && matches!(source.descriptor.stencil_format,Some(P::Stencil8|P::X32Stencil8));
+        if !depth&&!stencil{return Ok(None);}
+        let mut variants=source.states.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(state)=variants.get(&mask){return Ok(Some(state.clone()));}
+        let mut descriptor=source.descriptor.clone();
+        if depth {descriptor.depth_format=Some(P::Depth32FloatStencil8);}
+        if stencil {descriptor.stencil_format=Some(P::Depth32FloatStencil8);}
+        let state=render(&source.device,&descriptor)?;
+        variants.insert(mask,state.clone());Ok(Some(state))
     }
 }

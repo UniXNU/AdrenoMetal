@@ -1,0 +1,109 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b443091..2e438df 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -702,6 +702,34 @@ impl CommandBuffer {
+         Ok(())
+     }
+ 
++    /// No Metal counterpart: removes the reservation of an uncommitted command buffer when
++    /// its consumer releases the last frontend object. The recorder and queue slot are released
++    /// with the last runtime handle. Committed work and its callbacks are left alone.
++    ///
++    /// A consumer must call this only when it will no longer use the command buffer.
++    pub fn discard_uncommitted(&self) {
++        let Ok(device) = self.device() else { return };
++        let core = device.core();
++        let removed = {
++            // Match enqueue/commit's lock order. Drop the queue's reference outside both locks:
++            // its final release can return resources and record deferred rendering cleanup.
++            let mut work = core.work.lock();
++            let mut state = self.state();
++            if state.status == CommandBufferStatus::Enqueued && state.building.is_some() {
++                let removed = work.discard_uncommitted(&self.inner);
++                state.status = CommandBufferStatus::NotEnqueued;
++                self.inner.changed.notify_all();
++                removed
++            } else {
++                None
++            }
++        };
++        if removed.is_some() {
++            core.work.wake();
++        }
++        drop(removed);
++    }
++
+     /// `commit`: hands the command buffer to the submit thread and returns. Where nothing is held,
+     /// submission follows the device's commit order, and whatever is ready goes in one
+     /// `vkQueueSubmit2`. A commit after a loss ends at once with
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2abb56b..91f9a3a 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1647,6 +1647,18 @@ impl WorkState {
+         self.push(cb);
+     }
+ 
++    /// Removes only an uncommitted reservation. Return its reference for release after the
++    /// caller drops the work/state locks; the next committed entry can then be staged.
++    pub(crate) fn discard_uncommitted(&mut self, cb: &Arc<CbInner>) -> Option<Arc<CbInner>> {
++        let fifo = self.fifos.iter_mut().find(|fifo| fifo.queue.is(&cb.queue))?;
++        let index = fifo.entries.iter().position(|entry| {
++            Arc::ptr_eq(&entry.cb, cb) && entry.pending.is_none()
++        })?;
++        let entry = fifo.entries.remove(index)?;
++        self.dirty = true;
++        Some(entry.cb)
++    }
++
+     /// Hands `cb` to the submit thread: at its place where it was enqueued, else at its queue's
+     /// end. With `error` (it ended while enqueued, and its place went), at its queue's end, to
+     /// retire with that error behind the work held or in flight before it.
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 59533f2..84358e7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -427,6 +427,42 @@ pub(crate) mod on_device {
+     /// handlers on the submit thread, its completed handlers on the completion thread), and runs
+     /// its commands; a queue keeps enqueue order and bounds its command buffers;
+     /// Metal's refusals.
++    #[test]
++    fn every_device_discards_uncommitted_reservations_without_canceling_later_work() {
++        each_device("command_discard_uncommitted", |name, _, device| {
++            let queue = device.new_command_queue(2).expect("a queue");
++            let baseline = device.counters().gauges().command_buffers;
++            // Repeated enqueue/release must never strand the queue's reference or its slot.
++            for _ in 0..128 {
++                let first = queue.command_buffer().expect("a command buffer");
++                first.enqueue().expect("an enqueue");
++                first.discard_uncommitted();
++                first.discard_uncommitted();
++                drop(first);
++                assert_eq!(device.counters().gauges().command_buffers, baseline, "{name}");
++            }
++            let first = queue.command_buffer().expect("an uncommitted head");
++            first.enqueue().expect("an enqueue");
++            let second = queue.command_buffer().expect("its follower");
++            let ran = Arc::new(AtomicUsize::new(0));
++            let called = Arc::clone(&ran);
++            second.add_completed_handler(move |_| { called.fetch_add(1, Ordering::SeqCst); })
++                .expect("a completion handler");
++            second.commit().expect("a commit");
++            // Releasing a committed frontend must keep its ordered GPU work and callback.
++            second.discard_uncommitted();
++            assert_eq!(second.status(), CommandBufferStatus::Committed, "{name}");
++            first.discard_uncommitted();
++            drop(first);
++            finished(name, &second);
++            assert_eq!(ran.load(Ordering::SeqCst), 1, "{name}");
++            // A buffer never enqueued also releases normally.
++            let third = queue.command_buffer().expect("a new buffer");
++            third.discard_uncommitted();
++            drop((third, second, queue, device));
++        });
++    }
++
+     #[test]
+     fn every_device_runs_command_buffers_through_their_states_and_handlers() {
+         each_device("command_states", |name, instance, device| {

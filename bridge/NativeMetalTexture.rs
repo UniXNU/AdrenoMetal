@@ -6,7 +6,7 @@ use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureType, Text
 use metal2vulkan_runtime as rt;
 use std::ops::{Deref, Range};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -85,7 +85,14 @@ impl TextureDescriptor {
         d.mipmap_level_count = narrow(self.mipmap_level_count)?;
         d.sample_count = narrow(self.sample_count)?;
         d.array_length = narrow(self.array_length)?;
-        d.usage = self.usage;
+        d.usage = if metal2vulkan::metal::format::block_extent(self.pixel_format).is_some()
+            && self.usage.contains(TextureUsage::SHADER_READ)
+            && !self.usage.contains(TextureUsage::SHADER_WRITE) {
+            // Unity's common texture allocator adds RenderTarget even to ASTC assets.
+            // Keep its Metal metadata, but make only the native compressed sampling image.
+            // Actual attachment use is refused by the runtime descriptor's usage check.
+            self.usage & (TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW)
+        } else { self.usage };
         d.swizzle = self.swizzle;
         // Upstream runtime v2 refuses StorageMode::Memoryless (Gap::MemorylessTexture).
         // Back memoryless descriptors with pooled Private storage while preserving Memoryless
@@ -101,7 +108,9 @@ impl TextureDescriptor {
 
 #[derive(Clone)]
 pub struct Texture {
-    raw: rt::Texture,
+    raw: Option<rt::Texture>,
+    logical: Option<Arc<Mutex<Logical>>>,
+    packed: bool,
     descriptor: TextureDescriptor,
     device: rt::Device,
     state: Arc<AtomicU64>,
@@ -114,10 +123,100 @@ pub struct Texture {
 impl Deref for Texture {
     type Target = rt::Texture;
     fn deref(&self) -> &rt::Texture {
-        &self.raw
+        self.raw.as_ref().expect("logical texture must be resolved before GPU use")
     }
 }
+fn shared_storage_enabled()->bool {
+    static VALUE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *VALUE.get_or_init(||std::env::var("NATIVE_METAL_DS_SHARED").as_deref()==Ok("1"))
+}
+struct Logical {
+    current: Option<Texture>,
+}
 impl Texture {
+    pub(crate) fn allocate_logical(device: &rt::Device, descriptor: &TextureDescriptor) -> Result<Self,String> {
+        let eligible=matches!(descriptor.pixel_format,PixelFormat::Depth32Float|PixelFormat::Stencil8)
+            && descriptor.texture_type==TextureType::Type2D && descriptor.depth==1
+            && descriptor.array_length==1 && descriptor.mipmap_level_count==1 && descriptor.sample_count==1
+            && matches!(descriptor.resource_options.storage_mode(),StorageMode::Private)
+            && descriptor.usage.contains(TextureUsage::RENDER_TARGET)
+            && !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+            && descriptor.swizzle==TextureSwizzleChannels::DEFAULT && !descriptor.is_drawable
+            && shared_storage_enabled();
+        if !eligible {return Self::allocate(device,descriptor);}
+        let runtime=descriptor.runtime()?;
+        // Preserve newTexture's validation before returning a deferred handle. A
+        // dedicated-only format retains the ordinary allocation/refusal path.
+        let backing_size=match device.heap_texture_size_and_align(&runtime) {
+            Ok(size)=>size.size,
+            Err(_)=>return Self::allocate(device,descriptor),
+        };
+        Ok(Self {raw:None,logical:Some(Arc::new(Mutex::new(Logical{current:None}))),packed:false,
+            descriptor:descriptor.clone(),device:device.clone(),state:Arc::new(AtomicU64::new(2)),lease:None,
+            ownership:crate::ownership::Ownership::new(vec![]),backing_size,
+            backing:crate::ownership::Ownership::new(vec![]),ycbcr:None})
+    }
+    /// An immutable physical generation for this call. Old generations and descriptor
+    /// grants are retained by recorded commands. First use fixes the storage for this allocation.
+    pub(crate) fn snapshot(&self)->Result<Option<Self>,String> {
+        if self.raw.is_some() {return Ok(None);}
+        let Some(logical)=&self.logical else{return Ok(None)};
+        let mut state=logical.lock().unwrap_or_else(|e|e.into_inner());
+        if state.current.is_none() {state.current=Some(Self::allocate(&self.device,&self.descriptor)?);}
+        let mut current=state.current.as_ref().unwrap().clone();
+        current.logical=Some(logical.clone());current.state=self.state.clone();
+        Ok(Some(current))
+    }
+    pub(crate) fn packed_attachment(&self)->bool {self.packed}
+    /// The first paired pass chooses immutable common storage. Fresh runtime images
+    /// read zero, so initial Load and partial Clear also require no migration.
+    /// Locks are address ordered; an existing placement is kept until the allocation is discarded.
+    pub(crate) fn share_fresh_pair(depth:&Self,stencil:&Self)->Result<Option<(Self,Self)>,String> {
+        let (Some(d),Some(s))=(&depth.logical,&stencil.logical) else{return Ok(None)};
+        if !std::ptr::eq(depth.device.raw().device,stencil.device.raw().device) {return Err("shared depth/stencil textures belong to different devices".into());}
+        if Arc::ptr_eq(d,s) || depth.pixel_format()!=PixelFormat::Depth32Float || stencil.pixel_format()!=PixelFormat::Stencil8
+            || depth.width()!=stencil.width() || depth.height()!=stencil.height() {return Ok(None);}
+        let install=|ds:&mut Logical,ss:&mut Logical|->Result<Option<(Self,Self)>,String> {
+            let snapshots=|d:&Texture,s:&Texture| {let mut d=d.clone();let mut s=s.clone();d.logical=depth.logical.clone();s.logical=stencil.logical.clone();Some((d,s))};
+            if let (Some(d),Some(s))=(&ds.current,&ss.current) {
+                if d.packed && s.packed && d.backing_identity()==s.backing_identity() {return Ok(snapshots(d,s));}
+            }
+            // A placement becomes immutable at first GPU/descriptor use. Rebinding an
+            // already recorded texture would make command-buffer submission order select
+            // different logical contents, especially across queues and changed partners.
+            if ds.current.is_some()||ss.current.is_some(){return Ok(None);}
+            let mut desc=depth.descriptor.clone();desc.pixel_format=PixelFormat::Depth32FloatStencil8;
+            desc.usage|=TextureUsage::SHADER_READ|TextureUsage::PIXEL_FORMAT_VIEW;
+            let root=Self::allocate(&depth.device,&desc)?;
+            let make=|logical:&Self,format|->Result<Self,String> {
+                let index=crate::ownership::reserve(&depth.device,rt::IndexClass::Texture)?;
+                let raw=(&*root).new_texture_view(format,TextureType::Type2D,0..1,0..1,Some(index.index()))
+                    .map_err(|e|format!("shared depth/stencil aspect view: {e:?}"))?;
+                Ok(Self {raw:Some(raw),logical:None,packed:true,descriptor:logical.descriptor.clone(),device:logical.device.clone(),
+                    state:logical.state.clone(),lease:None,ownership:crate::ownership::Ownership::new(vec![index.owner(),root.ownership.clone()]),
+                    backing_size:root.backing_size,backing:root.backing.clone(),ycbcr:None})
+            };
+            let d=make(depth,PixelFormat::Depth32Float)?;
+            let s=make(stencil,PixelFormat::X32Stencil8)?;
+            let pair=snapshots(&d,&s);ds.current=Some(d);ss.current=Some(s);Ok(pair)
+        };
+        if (Arc::as_ptr(d) as usize)<(Arc::as_ptr(s) as usize) {
+            install(&mut d.lock().unwrap_or_else(|e|e.into_inner()),&mut s.lock().unwrap_or_else(|e|e.into_inner()))
+        } else {let mut ss=s.lock().unwrap_or_else(|e|e.into_inner());let mut ds=d.lock().unwrap_or_else(|e|e.into_inner());install(&mut ds,&mut ss)}
+    }
+
+    pub(crate) fn continuation_eligible(&self) -> bool {
+        // Imported/buffer-backed/heap placements can alias storage through another handle.
+        // Owned images and their views are observed at the command-buffer encoder boundaries.
+        self.lease.is_none() && self.backing.0.is_empty() && self.ycbcr.is_none()
+    }
+    pub(crate) fn backing_identity(&self) -> usize {
+        Arc::as_ptr(&self.backing) as usize
+    }
+    pub(crate) fn device(&self) -> &rt::Device {
+        &self.device
+    }
+
     pub(crate) fn placed(
         raw: rt::Texture,
         descriptor: TextureDescriptor,
@@ -132,7 +231,7 @@ impl Texture {
             owners.push(index.owner());
         }
         Self {
-            raw,
+            raw: Some(raw), logical: None, packed: false,
             descriptor,
             device,
             state: Arc::new(AtomicU64::new(2)),
@@ -166,7 +265,7 @@ impl Texture {
             .map_err(|e| format!("texture: {e:?}"))?;
         let owners = index.into_iter().map(|r| r.owner()).collect();
         Ok(Self {
-            raw,
+            raw: Some(raw), logical: None, packed: false,
             descriptor: descriptor.clone(),
             device: device.clone(),
             state: Arc::new(AtomicU64::new(2)),
@@ -211,7 +310,7 @@ impl Texture {
         let mut reported = descriptor.clone();
         reported.swizzle = TextureSwizzleChannels::DEFAULT;
         Self {
-            raw,
+            raw: Some(raw), logical: None, packed: false,
             descriptor: reported,
             device: device.clone(),
             state: Arc::new(AtomicU64::new(2)),
@@ -256,7 +355,7 @@ impl Texture {
         }
         owners.push(buffer.ownership.clone());
         Ok(Self {
-            raw,
+            raw: Some(raw), logical: None, packed: false,
             descriptor: descriptor.clone(),
             device: device.clone(),
             state: Arc::new(AtomicU64::new(2)),
@@ -268,7 +367,7 @@ impl Texture {
         })
     }
     pub fn new_texture_view(&self, format: PixelFormat) -> Result<Self, String> {
-        let d = self.raw.descriptor();
+        let d = (**self).descriptor();
         let layers = if matches!(d.texture_type, TextureType::Cube | TextureType::CubeArray) {
             d.array_length
                 .checked_mul(6)
@@ -312,19 +411,21 @@ impl Texture {
                 return ycbcr.source().convert(&view_desc);
             }
         }
-        let runtime_format = if self.ycbcr.is_some() && format == self.descriptor.pixel_format {
-            self.raw.descriptor().pixel_format
+        let runtime_format = if self.packed && format == PixelFormat::Stencil8 {
+            PixelFormat::X32Stencil8
+        } else if self.ycbcr.is_some() && format == self.descriptor.pixel_format {
+            (**self).descriptor().pixel_format
         } else {
             format
         };
         let narrow = |v| u32::try_from(v).map_err(|_| "texture view range exceeds u32".to_owned());
-        let index = if texture_needs_index(runtime_format, self.raw.descriptor().usage) {
+        let index = if texture_needs_index(runtime_format, (**self).descriptor().usage) {
             Some(crate::ownership::reserve(&self.device, rt::IndexClass::Texture)?)
         } else {
             None
         };
         let raw = self
-            .raw
+            .deref()
             .new_texture_view_with_swizzle(
                 runtime_format,
                 kind,
@@ -337,7 +438,7 @@ impl Texture {
         let runtime = raw.descriptor();
         let mut descriptor = self.descriptor.clone();
         descriptor.texture_type = runtime.texture_type;
-        descriptor.pixel_format = if self.ycbcr.is_some() && format == self.descriptor.pixel_format
+        descriptor.pixel_format = if self.packed || (self.ycbcr.is_some() && format == self.descriptor.pixel_format)
         {
             format
         } else {
@@ -354,8 +455,11 @@ impl Texture {
             owners.push(index.owner());
         }
         owners.push(self.backing.clone());
+        // Runtime views retain their parent texture. Keep the parent's consumer
+        // descriptor grants too, including the common D32S8 root's hidden index.
+        owners.push(self.ownership.clone());
         Ok(Self {
-            raw,
+            raw: Some(raw), logical: None, packed: self.packed,
             descriptor,
             device: self.device.clone(),
             state: self.state.clone(),
@@ -464,6 +568,46 @@ pub(crate) fn texture_needs_index(pixel_format: PixelFormat, usage: TextureUsage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_assets_keep_metadata_but_omit_unusable_attachment_allocation() {
+        for format in [PixelFormat::ASTC6x6LDR, PixelFormat::ASTC6x6SRGB, PixelFormat::BC1RGBA] {
+            let mut d = TextureDescriptor::texture_2d(format, 32, 32, false);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW;
+            let runtime = d.runtime().unwrap();
+            assert_eq!(runtime.usage, TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
+            assert!(d.usage.contains(TextureUsage::RENDER_TARGET));
+            d.usage |= TextureUsage::SHADER_WRITE;
+            assert_eq!(d.runtime().unwrap().usage, d.usage);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device supporting BC1"]
+    fn gpu_compressed_sampling_asset_preserves_block_bytes_and_refuses_real_attachment_use() {
+        let cache = std::env::temp_dir().join(format!("nmb-compressed-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let (device, registry) = crate::open(c"libvulkan.so.1",
+            &std::ffi::CString::new(cache.to_str().unwrap()).unwrap()).unwrap();
+        let mut d = TextureDescriptor::texture_2d(PixelFormat::BC1RGBA, 8, 8, false);
+        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let texture = Texture::allocate(&device, &d).unwrap();
+        assert_eq!(texture.usage(), d.usage);
+        assert_eq!((&*texture).descriptor().usage, TextureUsage::SHADER_READ);
+        let region = rt::Region {origin:[0;3],size:[8,8,1]};
+        let bytes:Vec<u8> = (0..32).map(|i| (i*7+3) as u8).collect();
+        texture.replace_region(region,0,0,rt::HostBytes::from(&bytes[..]),16,32).unwrap();
+        let mut read=vec![0u8;32];
+        texture.get_bytes(&mut read,16,32,region,0,0).unwrap();
+        assert_eq!(read,bytes);
+        let queue=device.new_command_queue(4).unwrap();
+        let command=queue.command_buffer().unwrap();
+        let mut pass=rt::RenderPassDescriptor::default();
+        pass.color_attachments[0].texture=Some((*texture).clone());
+        assert!(command.render_command_encoder(&pass).is_err());
+        drop((command,pass,queue,texture,registry,device));
+        let _=std::fs::remove_dir_all(cache);
+    }
 
     #[test]
     fn memoryless_descriptor_maps_to_private_runtime_storage() {

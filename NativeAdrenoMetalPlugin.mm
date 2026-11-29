@@ -79,6 +79,17 @@ static bool requested() {
     char path[1024];
     return requestedPath("NativeAdrenoMetal.publish", path, sizeof path);
 }
+// Addon staging replaces listed files but keeps unlisted Data files. Comparison
+// packages write both 0 and 1 explicitly so a previous selection cannot linger.
+static bool requestedFlag(const char *name) {
+    char path[1024];
+    if (!requestedPath(name, path, sizeof path)) return false;
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    const int value = fgetc(file);
+    fclose(file);
+    return value == '1';
+}
 static Gpu *makeGpu(unsigned port) {
     void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
     if (!iokit) return nullptr;
@@ -388,6 +399,17 @@ static id deviceForPort(unsigned port) {
         // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
         if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
         else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
+        // Separate depth/stencil compatibility: production pruning/continuations and
+        // an opt-in native-feedback comparison, selected before device creation.
+        setenv("NATIVE_METAL_DS_PRUNE", bootArgSet("m2v-ds-prune=0") ? "0" : "1", 1);
+        setenv("NATIVE_METAL_DS_CONTINUE", bootArgSet("m2v-ds-continue=0") ? "0" : "1", 1);
+        const bool dsSharedOff = bootArgSet("m2v-ds-shared=0")
+            || requestedFlag("NativeAdrenoMetal.ds-shared-disabled");
+        const bool dsShared = bootArgSet("m2v-ds-shared=1") || requestedFlag("NativeAdrenoMetal.ds-shared");
+        setenv("NATIVE_METAL_DS_SHARED", !dsSharedOff && dsShared ? "1" : "0", 1);
+        const bool dsFeedback = bootArgSet("m2v-ds-feedback=1")
+            || requestedFlag("NativeAdrenoMetal.ds-feedback");
+        setenv("NATIVE_METAL_DS_FEEDBACK", dsFeedback ? "1" : "0", 1);
         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
         else unsetenv("METAL2VULKAN_FE_DEDUP");

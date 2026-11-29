@@ -1,0 +1,40 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d1a7177..b3c3ce1 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3030,6 +3030,11 @@ fn checked(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
+ /// takes it.
+ pub(crate) fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+     match d.usage.is_empty() {
++        true if formats::block_extent(d.pixel_format).is_some() => {
++            // Unknown usage permits every operation the format supports. Compressed
++            // blocks cannot be render targets or shader-written images on Metal.
++            TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW
++        }
+         true => {
+             TextureUsage::SHADER_READ
+                 | TextureUsage::SHADER_WRITE
+@@ -7287,3 +7292,23 @@ impl Texture {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod compressed_unknown_usage_tests {
++    use super::*;
++
++    #[test]
++    fn unknown_compressed_usage_keeps_sampling_and_views_without_attachment_writes() {
++        for pf in [PixelFormat::ASTC6x6LDR, PixelFormat::ASTC6x6SRGB,
++                   PixelFormat::ASTC4x4LDR, PixelFormat::BC1RGBA, PixelFormat::ETC2RGB8] {
++            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 16, 16);
++            d.usage = TextureUsage::empty();
++            assert_eq!(usage_taken(&d), TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
++            d.usage = TextureUsage::RENDER_TARGET;
++            assert_eq!(usage_taken(&d), TextureUsage::RENDER_TARGET);
++        }
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
++        d.usage = TextureUsage::empty();
++        assert!(usage_taken(&d).contains(TextureUsage::RENDER_TARGET));
++    }
++}
