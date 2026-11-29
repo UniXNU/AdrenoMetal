@@ -177,6 +177,7 @@ pub trait Kind: Clone + Send + Sync + 'static {
     /// What the resource was made of.
     type Recipe: Send + Sync + 'static;
     fn make(device: &Device, recipe: &Self::Recipe) -> Result<Self, String>;
+    fn snapshot(&self) -> Result<Option<Self>,String> {Ok(None)}
     /// The runtime's `setPurgeableState:`.
     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String>;
     /// The bytes of device memory it holds.
@@ -186,8 +187,9 @@ pub trait Kind: Clone + Send + Sync + 'static {
 impl Kind for Texture {
     type Recipe = TextureDescriptor;
     fn make(device: &Device, recipe: &TextureDescriptor) -> Result<Texture, String> {
-        Texture::allocate(device, recipe)
+        Texture::allocate_logical(device, recipe)
     }
+    fn snapshot(&self)->Result<Option<Self>,String> {Texture::snapshot(self)}
     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
         self.set_purgeable_state(state).map_err(|error| format!("purgeable state: {error:?}"))
     }
@@ -532,11 +534,11 @@ impl<T: Kind> Resource<T> {
 
     /// The object for a call that uses the resource, placed again where it was discarded, and made whole where it was light.
     pub fn live(&self) -> Result<Live<'_, T>, String> {
-        match self {
-            Resource::Fixed(object, _) => Ok(Live::Fixed(object)),
-            Resource::Kept(cell) => cell.live().map(Live::Placed),
-
-        }
+        let object=match self {
+            Resource::Fixed(object, _) => Live::Fixed(object),
+            Resource::Kept(cell) => Live::Placed(cell.live()?),
+        };
+        Ok(match object.snapshot()? {Some(current)=>Live::Placed(current),None=>object})
     }
 
     /// The placement used for a slot binding.

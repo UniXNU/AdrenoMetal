@@ -35,3 +35,5 @@ Compressed sampling assets retain Metal usage metadata while omitting an unusabl
 Separate D32 and S8 attachments use a bounded per-queue D32S8 scratch with GPU plane copies. Attachment aliases sample the packed contents. Runtime patch 0092 supports depth/stencil attachment-read shadows and emits separate copy regions for each aspect. Single-sample non-layered passes without resolves are covered; depth/stencil and untouched pixels are checked by GPU-ICD regressions. This correctness series adds no performance defaults or private driver ABI.
 
 Copy pruning and same-command-buffer continuations preserve aspect, rounded regions, late StoreAction and encoder/event/commit observations. Native depth feedback is an independent opt-in comparison. Fixed-workload copy counts describe the host regression; Uke frame-time gains remain unmeasured.
+
+Shared D32/S8 placement is opt-in in this upstream draft. The first paired use selects common D32S8 storage, preserving fixed identities after GPU/view/argument use. Host tests compare exact pixels with normal combined attachments. Uke C owner saw no clear subjective change; full-scene hit rates were not measured.

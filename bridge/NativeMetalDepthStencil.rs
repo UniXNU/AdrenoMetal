@@ -251,7 +251,10 @@ impl Emulation {
     pub fn set_store(&mut self, aspect:usize, action:rt::StoreAction) {self.stores[aspect]=kept(action);}
     pub fn redirected(&self, texture: &Texture) -> Result<Option<&rt::Texture>, String> {
         let identity = texture.backing_identity();
-        if identity != self.depth_identity && identity != self.stencil_identity { return Ok(None); }
+        let stencil=matches!(texture.pixel_format(),P::Stencil8|P::X32Stencil8);
+        // Shared backing may also expose the other logical plane, which is not an
+        // attachment of this emulated pair. Redirect only the plane it actually uses.
+        if identity != if stencil {self.stencil_identity}else{self.depth_identity} {return Ok(None);}
         if texture.texture_type() != TextureType::Type2D || texture.mipmap_level_count() != 1
             || texture.array_length() != 1 || texture.width() != self.scratch.size[0] as u64
             || texture.height() != self.scratch.size[1] as u64 {
