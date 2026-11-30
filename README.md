@@ -14,6 +14,17 @@ The five UniXNU runtime and translator changes are maintained directly in `UniXN
 - Zero-copy in-place linear textures (with `VK_EXT_attachment_feedback_loop_layout`) over imported host memory.
 - Entry-return floor tail guard across translator shader stages.
 
+## Render worker scheduling
+
+The render server installs user-interactive host QoS on its runtime workers before
+opening the device returns. Submission, completion, pool allocation and retirement
+therefore run in the compositor's scheduling class. Other clients retain the host
+default. The C bridge offers `nmb_device_open_with_worker_start` for a process-lifetime,
+thread-safe callback; ordinary `nmb_device_open` preserves its existing behavior.
+The callback runs once per device worker, before ready notification and first work.
+Compiler and cache helper threads retain their own scheduling policy. The Darwin
+fence watcher inherits the requesting completion thread's QoS and relative priority.
+
 ## Bridge architecture
 
 Indirect buffer and texture declarations, heap declarations, encoder barriers, concurrent compute and queue enqueueing use the runtime public APIs. Commands retain both Objective-C resource owners and consumer placement leases until real GPU completion. Native IOSurface writes are marked across render attachments, resolves, blits and shader-write bindings; ordinary commands keep upstream scheduling behavior.

@@ -6896,6 +6896,11 @@ static void logClientMemory() {
  dispatch_resume(timer);
 }
 
+static void renderWorkerStart() {
+ // The display and encoder wait on these workers. A default-priority submit,
+ // completion or allocator worker can otherwise sit runnable behind app work.
+ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+}
 extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
  if(gDeviceObject)return false;
  nmb_cache_readable_by_all(writer);
@@ -6924,7 +6929,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
   }
  }
- gDevice=nmb_device_open(loader,cache);
+ gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))

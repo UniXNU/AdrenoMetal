@@ -1,0 +1,105 @@
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -295,6 +295,7 @@
+ pub(crate) type BeginNativeSplitDS = unsafe extern "system" fn(vk::CommandBuffer, *const vk::RenderingInfo<'_>);
+ 
+ pub(crate) struct Core {
++    worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
+@@ -484,6 +485,12 @@
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// Runs once on each device worker before it reports ready or processes work.
++    /// Consumers can install their host scheduling class here. The callback must
++    /// be thread-safe, return promptly and avoid calling back into the device.
++    /// `None` preserves the host's default scheduling. Cache and translation
++    /// helper threads retain their own scheduling and do not call this hook.
++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -983,6 +990,7 @@
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+         let core = Arc::new(Core {
++            worker_start: options.worker_start,
+             instance,
+             physical: raw,
+             device,
+@@ -1433,6 +1441,15 @@
+     counters: &Counters,
+     body: impl FnOnce() + Send + 'static,
+ ) -> std::io::Result<thread::JoinHandle<()>> {
++    start_with_setup(name, counters, None, body)
++}
++
++fn start_with_setup(
++    name: &str,
++    counters: &Counters,
++    setup: Option<Arc<dyn Fn() + Send + Sync>>,
++    body: impl FnOnce() + Send + 'static,
++) -> std::io::Result<thread::JoinHandle<()>> {
+     let counters = counters.clone();
+     // Nothing is sent: the thread drops `holding` once it holds its slot, or as it unwinds.
+     let (holding, held) = mpsc::channel::<()>();
+@@ -1440,6 +1457,9 @@
+         .name(name.to_string())
+         .spawn(move || {
+             let _slot = counters.thread_started();
++            if let Some(setup) = setup {
++                setup();
++            }
+             drop(holding);
+             body();
+         })?;
+@@ -1453,7 +1473,8 @@
+     let ending = Ending(Arc::clone(&ended));
+     let core = Arc::clone(core);
+     let counters = core.counters.clone();
+-    let handle = start(name, &counters, move || {
++    let setup = core.worker_start.clone();
++    let handle = start_with_setup(name, &counters, setup, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+@@ -2058,3 +2079,37 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++mod worker_start_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn setup_runs_before_ready_and_body_once() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let setup_calls = Arc::clone(&calls);
++        let body_calls = Arc::clone(&calls);
++        let setup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
++            assert_eq!(setup_calls.fetch_add(1, Ordering::SeqCst), 0);
++        });
++        let counters = Counters::new();
++        let thread = start_with_setup("worker-start-test", &counters, Some(setup), move || {
++            assert_eq!(body_calls.fetch_add(1, Ordering::SeqCst), 1);
++        }).unwrap();
++        assert!(calls.load(Ordering::SeqCst) >= 1);
++        thread.join().unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++    }
++
++    #[test]
++    fn default_start_keeps_existing_body_and_join() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let body_calls = Arc::clone(&calls);
++        let counters = Counters::new();
++        start("default-start-test", &counters, move || {
++            body_calls.fetch_add(1, Ordering::SeqCst);
++        }).unwrap().join().unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++    }
++}
