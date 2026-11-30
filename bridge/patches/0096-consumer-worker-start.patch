@@ -119,3 +119,15 @@ index 27cb73372e7b9662b76600e75528f93ab59a6618..b916b2f750b8de28641c9459f8f9ef2d
 +        assert_eq!(calls.load(Ordering::SeqCst), 1);
 +    }
 +}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 0021a614417c2bc8b3def40f879e4e5dbe375b42..be3a1e3032dccc85090aee04af9a5d8ef96503d9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1286,6 +1286,7 @@ field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFea
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_cap	pub pipeline_cache_cap: Option<u64>
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_dir	pub pipeline_cache_dir: Option<PathBuf>
+ field	metal2vulkan-runtime::DeviceOptions.stage_memory_ceiling	pub stage_memory_ceiling: u64
++field	metal2vulkan-runtime::DeviceOptions.worker_start	pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::fd::OwnedFd
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::windows::io::OwnedHandle
+ field	metal2vulkan-runtime::Export.memory_type	pub memory_type: u32
