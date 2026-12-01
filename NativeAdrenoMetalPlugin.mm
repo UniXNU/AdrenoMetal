@@ -388,6 +388,14 @@ static id deviceForPort(unsigned port) {
         // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
         if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
         else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
+        // Separate depth/stencil compatibility: production pruning/continuations and
+        // an opt-in native-feedback comparison, selected before device creation.
+        setenv("NATIVE_METAL_DS_PRUNE", bootArgSet("m2v-ds-prune=0") ? "0" : "1", 1);
+        setenv("NATIVE_METAL_DS_CONTINUE", bootArgSet("m2v-ds-continue=0") ? "0" : "1", 1);
+        char dsFeedbackPath[1024];
+        const bool dsFeedback = bootArgSet("m2v-ds-feedback=1")
+            || requestedPath("NativeAdrenoMetal.ds-feedback", dsFeedbackPath, sizeof dsFeedbackPath);
+        setenv("NATIVE_METAL_DS_FEEDBACK", dsFeedback ? "1" : "0", 1);
         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
         else unsetenv("METAL2VULKAN_FE_DEDUP");

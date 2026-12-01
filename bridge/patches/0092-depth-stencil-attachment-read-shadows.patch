@@ -1,0 +1,42 @@
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b9dc55a..bc574ca 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2944,7 +2944,11 @@ impl RenderCommandEncoder {
+                 continue;
+             }
+             let regions: Vec<vk::ImageCopy> = (copied.iter())
+-                .map(|area| region(area, s.aspects))
++                .flat_map(|area| {
++                    [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
++                        .into_iter().filter(move |&aspect| s.aspects.contains(aspect))
++                        .map(move |aspect| region(area, aspect))
++                })
+                 .collect();
+             count += copied.len() as u64;
+             bytes += (copied.iter())
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b3c3ce1..e5367ab 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2155,8 +2155,9 @@ impl Plan {
+     fn reads_attachments(&self, core: &Core) -> bool {
+         core.attachment_reads
+             && self.sampled.is_some()
+-            && self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+-            && self.aspects == vk::ImageAspectFlags::COLOR
++            && (self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++                || (self.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
++                    && self.samples == vk::SampleCountFlags::TYPE_1))
+     }
+ 
+     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
+@@ -3204,7 +3205,7 @@ fn planned(
+     // it has the attachment feedback loop, else through a copy into the image's shadow. The image
+     // takes the sampled usage for it where shaders do not read the texture.
+     let mut attachment_reads = plan.reads_attachments(core);
+-    let looped = attachment_reads && core.feedback_loop;
++    let looped = attachment_reads && core.feedback_loop && plan.aspects == vk::ImageAspectFlags::COLOR;
+     let mut image_usage = plan.usage;
+     if attachment_reads {
+         image_usage |= vk::ImageUsageFlags::SAMPLED;

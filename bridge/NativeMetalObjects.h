@@ -498,6 +498,7 @@ bool nmb_blit_texture_to_buffer_options(NmbEncoder *, NmbTexture *source, uint64
                                         uint64_t bytes_per_image, uint64_t options);
 bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *);
 uint64_t nmb_command_buffer_diagnostic_id(const NmbCommandBuffer *buffer);
+bool nmb_command_buffer_depth_stencil_stats(const NmbCommandBuffer *, uint64_t * /* copies, bytes, reused passes */);
 void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
 /* Runtime-v2 DEBUG metrics, 32 words: version; submissions, submit infos, submit ns/max ns,
    queue-lock ns; passes, barriers, copied/zeroed bytes; pipelines, pipeline ns;
