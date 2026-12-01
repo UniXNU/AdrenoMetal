@@ -6,6 +6,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include "../NativeBridgeMetalFrontend.h"
 
@@ -14,6 +15,48 @@ __attribute__((noinline)) static id nothing() {return nil;}
 @protocol CompletionQueue
 - (void)setCompletionQueue:(dispatch_queue_t)queue;
 @end
+
+// Unity can hold the public monitor while waiting. Exercise both runtime and
+// serial completion queues, including failed-CB scheduled-handler delivery.
+static bool callerMonitor(id<MTLCommandQueue> queue, id<MTLBuffer> buffer) {
+    for (bool serial : {false, true}) {
+        [(id<CompletionQueue>)queue setCompletionQueue:serial ? dispatch_queue_create("monitor-test", DISPATCH_QUEUE_SERIAL) : nil];
+        for (unsigned variant : {0u, 1u, 2u, 3u}) {
+            const bool refused = variant >= 2;
+            const bool withScheduled = variant % 2 != 0;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            std::atomic<unsigned> scheduledCount{0}, completedCount{0};
+            auto scheduled = &scheduledCount, completed = &completedCount;
+            if (withScheduled) [cb addScheduledHandler:^(id<MTLCommandBuffer>) {++*scheduled;}];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer>) {++*completed;}];
+            auto blit = [cb blitCommandEncoder];
+            [blit fillBuffer:refused ? (id<MTLBuffer>)nothing() : buffer range:NSMakeRange(0, 16) value:0x6b];
+            [blit endEncoding];
+            auto returned = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                @synchronized(cb) {
+                    [cb commit];
+                    [cb waitUntilScheduled];
+                    [cb waitUntilCompleted];
+                }
+                dispatch_semaphore_signal(returned);
+            });
+            if (dispatch_semaphore_wait(returned, deadline())) {
+                std::printf("FAIL caller monitor blocked serial=%d variant=%u\n", serial, variant);
+                // Blocked callbacks hold pointers to this stack. Exit without
+                // unwinding beneath asynchronous work.
+                std::fflush(stdout);std::_Exit(1);
+            }
+            if (scheduledCount != (withScheduled ? 1u : 0u) || completedCount != 1 ||
+                cb.status != (refused ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted)) {
+                std::printf("FAIL caller monitor serial=%d variant=%u scheduled=%u completed=%u status=%lu\n",
+                    serial, variant, scheduledCount.load(), completedCount.load(), (unsigned long)cb.status);
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
@@ -94,6 +137,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
+        if (!callerMonitor(queue, buffer)) return 1;
         CFRelease(surface);
         std::puts("PASS: scheduling precedes completion on runtime/serial queues; scheduled waits ignore blocked completed handlers; frontend/runtime refusals announce no scheduling");
     }
