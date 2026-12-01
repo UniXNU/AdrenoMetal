@@ -2029,6 +2029,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         }
         out.depth_format = optional_format(d.depth_format)?;
         out.stencil_format = optional_format(d.stencil_format)?;
+        crate::depth_stencil::normalize_pipeline(&mut out);
         out.raster_sample_count = d.samples.max(1) as u32;
         out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
         out.rasterization_enabled = d.rasterization != 0;
@@ -2524,13 +2525,13 @@ pub extern "C" fn nmb_depth_stencil_release(state: *mut NmbDepthStencil) {
 
 // ---- queues and command buffers ----
 
-pub struct NmbQueue(CommandQueue);
-pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
+pub struct NmbQueue(CommandQueue, Arc<crate::depth_stencil::Pool>);
+pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>, Arc<crate::depth_stencil::Pool>);
 static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?))))
+    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?, Arc::new(crate::depth_stencil::Pool::default())))))
 }
 
 #[unsafe(no_mangle)]
@@ -2541,19 +2542,31 @@ pub extern "C" fn nmb_queue_release(queue: *mut NmbQueue) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
     guard(std::ptr::null_mut(), || {
+        let id = COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool = get(queue)?.1.clone();
         let queue = &get(queue)?.0;
         let command = queue.command_buffer().map_err(e("command buffer"))?;
         let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
         let held = owners.clone();
-        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
+        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear())
+            .map_err(e("resource retirement"))?;
         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
+            id, owners, queue.clone(), Mutex::new(None), pool)))
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuffer) {
-    release(command_buffer)
+    guard((), || {
+        if !command_buffer.is_null() {
+            // The runtime FIFO retains an explicit enqueue even before commit. Once the
+            // frontend object is gone, remove that reservation so it cannot strand the
+            // queue's later work or consume its bounded command-buffer slots forever.
+            get(command_buffer)?.0.discard_uncommitted();
+            release(command_buffer);
+        }
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2875,6 +2888,7 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
 pub struct NmbEncoder {
     command_buffer_id: u64,
     kind: NmbEncoderKind,
+    separated_depth_stencil: Option<crate::depth_stencil::Emulation>,
 }
 
 enum NmbEncoderKind {
@@ -2900,6 +2914,7 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
         Ok(boxed(NmbEncoder {
             command_buffer_id: cb.2,
             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+            separated_depth_stencil: None,
         }))
     })
 }
@@ -2911,6 +2926,7 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
         Ok(boxed(NmbEncoder {
             command_buffer_id: cb.2,
             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+            separated_depth_stencil: None,
         }))
     })
 }
@@ -3008,10 +3024,25 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
         }
         let cb = get(command_buffer)?;
-        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
+        let mut separated_depth_stencil = None;
+        let encoder = match cb.0.render_command_encoder(&pass) {
+            Ok(encoder) => encoder,
+            Err(metal2vulkan_runtime::Error::Unsupported(metal2vulkan_runtime::Gap::RenderPass {
+                kind: metal2vulkan_runtime::RenderPassKind::DepthStencilViews,
+            })) => {
+                let emulation = crate::depth_stencil::Emulation::prepare(&cb.6, &cb.1, &cb.0, &mut pass,
+                    get(d.depth.texture)?.0.live()?.backing_identity(), get(d.stencil.texture)?.0.live()?.backing_identity())?;
+                cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(emulation.owner());
+                let encoder = cb.0.render_command_encoder(&pass).map_err(e("packed depth/stencil encoder"))?;
+                separated_depth_stencil = Some(emulation);
+                encoder
+            }
+            Err(error) => return Err(format!("render encoder: {error:?}")),
+        };
         Ok(boxed(NmbEncoder {
             command_buffer_id: cb.2,
             kind: NmbEncoderKind::Render(encoder),
+            separated_depth_stencil,
         }))
     })
 }
@@ -3029,6 +3060,7 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
             NmbEncoderKind::Render(r) => r.end_encoding(),
             NmbEncoderKind::Blit(b) => b.end_encoding(),
         };
+        if let Some(separated) = encoder.separated_depth_stencil { separated.finish()?; }
         Ok(true)
     })
 }
@@ -3225,7 +3257,11 @@ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, 
         if let Some(ref tex) = texture {
             tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
         }
-        let texture = texture.as_deref().map(|texture| &**texture);
+        let redirected = match (enc.separated_depth_stencil.as_ref(), texture.as_deref()) {
+            (Some(separated), Some(texture)) => separated.redirected(texture)?,
+            _ => None,
+        };
+        let texture = redirected.or_else(|| texture.as_deref().map(|texture| &**texture));
         match (&mut enc.kind, stage) {
             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
@@ -3786,7 +3822,7 @@ pub extern "C" fn nmb_queue_new_with_max_command_buffer_count(device: *mut NmbDe
     guard(std::ptr::null_mut(), || {
         let count = u32::try_from(count).map_err(e("command queue limit"))?;
         let queue = get(device)?.0.new_command_queue(count).map_err(e("command queue"))?;
-        Ok(Box::into_raw(Box::new(NmbQueue(queue))))
+        Ok(Box::into_raw(Box::new(NmbQueue(queue, Arc::new(crate::depth_stencil::Pool::default())))))
     })
 }
 
