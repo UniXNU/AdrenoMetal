@@ -178,6 +178,13 @@ pub struct NmbDevice(Device, std::sync::Arc<crate::archive::Registry>, std::sync
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
+    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
+    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
+}
+
+/// As `nmb_device_open`; `worker_start` is a process-lifetime, thread-safe callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_open_with_worker_start(loader: *const c_char, cache: *const c_char, worker_start: Option<extern "C" fn()>) -> *mut NmbDevice {
     guard(std::ptr::null_mut(), || {
         if loader.is_null() || cache.is_null() {
             return Err("loader and cache are required".into());
@@ -185,7 +192,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         // SAFETY: the caller's contract.
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
         open_runtime_diagnostics(cache.to_string_lossy().as_ref());
-        let (device, registry) = match crate::open(loader, cache) {
+        let (device, registry) = match crate::open_with_worker_start(loader, cache, worker_start) {
             Ok(opened) => opened,
             Err(error) => {
                 if std::env::var("SHENG_DIAG").as_deref() == Ok("1") {
@@ -4167,4 +4174,25 @@ pub extern "C" fn nmb_command_buffer_keep(command: *const NmbCommandBuffer, reso
         get(command)?.3.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod worker_start_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn worker_start() {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+    }
+    #[test]
+    fn device_worker_callback_is_installed_before_open_returns() {
+        let root = std::env::temp_dir().join(format!("nmb-worker-start-{}", std::process::id()));
+        let cache = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        STARTED.store(0, Ordering::SeqCst);
+        let device = unsafe { nmb_device_open_with_worker_start(c"libvulkan.so.1".as_ptr(), cache.as_ptr(), Some(worker_start)) };
+        assert!(!device.is_null(), "{}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
+        assert_eq!(STARTED.load(Ordering::SeqCst), 4);
+        nmb_device_release(device);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

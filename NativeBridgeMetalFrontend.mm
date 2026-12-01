@@ -61,6 +61,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
 #include "bridge/NativeMetalObjects.h"
 #include "SharedShaderCache.h"
 #include "QueuePriority.h"
+#include "RenderWorkerScheduling.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -3087,6 +3088,47 @@ static thread_local EncodeBatch *tBatch;
 // M4.7 Switch S1: Adopt CoreAnimation's real-time Mach THREAD_TIME_CONSTRAINT_POLICY first
 // (pthread_getschedparam reports SCHED_OTHER for Mach RT threads and previously no-op'd!),
 // falling back to POSIX schedparam for non-RT fixed-priority threads.
+struct RenderSchedulingHost {
+ using Thread=thread_t;
+ struct Policy {
+  bool realtime=false;
+  thread_time_constraint_policy_data_t time{};
+  thread_extended_policy_data_t extended{};
+  thread_precedence_policy_data_t precedence{};
+ };
+ static Thread current(){return mach_thread_self();}
+ static void release(Thread thread){mach_port_deallocate(mach_task_self(),thread);}
+ static bool alive(Thread thread){mach_port_type_t type=0;return mach_port_type(mach_task_self(),thread,&type)==KERN_SUCCESS && (type&MACH_PORT_TYPE_SEND);}
+ static bool capture(pthread_t reference,Policy &p) {
+  const thread_t thread=pthread_mach_thread_np(reference);
+  if(thread==MACH_PORT_NULL)return false;
+  boolean_t def=FALSE;mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  if(thread_policy_get(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,&count,&def)==KERN_SUCCESS && !def && p.time.period && p.time.computation){p.realtime=true;return true;}
+  int scheduling=SCHED_OTHER;sched_param param{};
+  if(pthread_getschedparam(reference,&scheduling,&param) || scheduling==SCHED_OTHER)return false;
+  count=THREAD_EXTENDED_POLICY_COUNT;def=FALSE;
+  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,&count,&def)!=KERN_SUCCESS)return false;
+  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
+  return thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,&count,&def)==KERN_SUCCESS;
+ }
+ static bool apply(Thread thread,const Policy &p) {
+  if(p.realtime)return thread_policy_set(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS;
+  thread_extended_policy_data_t oldExtended{};thread_precedence_policy_data_t oldPrecedence{};
+  mach_msg_type_number_t count=THREAD_EXTENDED_POLICY_COUNT;boolean_t def=FALSE;
+  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,&count,&def)!=KERN_SUCCESS)return false;
+  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
+  if(thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,&count,&def)!=KERN_SUCCESS)return false;
+  if(thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,THREAD_EXTENDED_POLICY_COUNT)!=KERN_SUCCESS)return false;
+  if(thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,THREAD_PRECEDENCE_POLICY_COUNT)==KERN_SUCCESS)return true;
+  (void)thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,THREAD_EXTENDED_POLICY_COUNT);
+  (void)thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,THREAD_PRECEDENCE_POLICY_COUNT);
+  return false;
+ }
+};
+static render_scheduling::Workers<RenderSchedulingHost> &renderWorkers() {
+ static auto *workers=new render_scheduling::Workers<RenderSchedulingHost>;
+ return *workers;
+}
 static std::atomic<pthread_t> gEncodeReference{nullptr};
 static void encodeAdoptReference() {
  static bool adopted=false;
@@ -3127,6 +3169,7 @@ static EncodeThread &encodeThread() {
     const uint32_t depth=(uint32_t)t.queue.size(),tasks=(uint32_t)batch->count;
     tEncodeBatchId=batch->serial;
     encodeAdoptReference();
+    renderWorkers().adopt(pthread_self());
     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
     const bool prof=cpuProfOn();
     const uint64_t wStart=prof?cpuProfNowNs():0;
@@ -6905,6 +6948,12 @@ static void logClientMemory() {
  dispatch_resume(timer);
 }
 
+static void renderWorkerStart() {
+ // The display and encoder wait on these workers. A default-priority submit,
+ // completion or allocator worker can otherwise sit runnable behind app work.
+ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+ renderWorkers().add();
+}
 extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
  if(gDeviceObject)return false;
  nmb_cache_readable_by_all(writer);
@@ -6933,7 +6982,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
   }
  }
- gDevice=nmb_device_open(loader,cache);
+ gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))

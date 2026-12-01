@@ -28,6 +28,10 @@ typedef struct NmbEvent NmbEvent;
 typedef struct NmbFence NmbFence;
 
 const char *nmb_last_error(void);
+/* Device workers call this once before reporting ready. The callback must be
+ * thread-safe, return promptly and remain callable for the process lifetime.
+ * A null callback preserves the ordinary device-open scheduling. */
+NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
 /* The bridge's embedded AIR fixtures: the runtime's own runtime_examples and kernel_function_constant_gate_fold. */
 const void *nmb_fixture_air(size_t *length);
 // The GPU scanout's half-float conversion kernel as AIR bitcode (GpuScanoutPresenter.h).

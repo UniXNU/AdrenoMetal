@@ -140,6 +140,10 @@ fn finish(command_buffer: &CommandBuffer, queue: &metal2vulkan_runtime::CommandQ
 }
 
 pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Arc<crate::archive::Registry>), String> {
+    open_with_worker_start(loader, cache, None)
+}
+
+pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start: Option<extern "C" fn()>) -> Result<(Device, std::sync::Arc<crate::archive::Registry>), String> {
     let loader = PathBuf::from(loader.to_str().map_err(|e| format!("loader path: {e}"))?);
     // SAFETY: the frontend gives the bundled Turnip library, which exports the Vulkan
     // instance entry points. Display submission is owned by the native display driver;
@@ -155,6 +159,9 @@ pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Ar
             continue;
         }
         let mut options = DeviceOptions::default();
+        options.worker_start = worker_start.map(|start| {
+            std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
+        });
         let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
         let registry = crate::archive::Registry::new(runtime_cache.clone());
         registry.seed_driver_blobs();

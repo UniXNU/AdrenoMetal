@@ -1,0 +1,133 @@
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 27cb73372e7b9662b76600e75528f93ab59a6618..b916b2f750b8de28641c9459f8f9ef2d3f281743 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -292,6 +292,7 @@ pub(crate) fn want_dynamic_feedback_loop(
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
++    worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
+@@ -476,6 +477,12 @@ pub(crate) struct Queues {
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// Runs once on each device worker before ready notification or work.
++    /// The process-lifetime callback must be thread-safe, return promptly and
++    /// avoid calling back into this device. `None` keeps host defaults.
++    /// Compiler and cache helper threads retain their own scheduling policy.
++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
++
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -719,8 +726,7 @@ impl Device {
+         let mut dyn_fb_queried =
+             vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default();
+         if capabilities.feedback_loop && dyn_fb_allowed && dyn_fb_listed && !dyn_fb_already {
+-            let mut query =
+-                vk::PhysicalDeviceFeatures2::default().push_next(&mut dyn_fb_queried);
++            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut dyn_fb_queried);
+             // SAFETY: `raw` is a Vulkan 1.3 physical device that lists `dyn_fb_ext`.
+             unsafe { vk_instance.get_physical_device_features2(raw, &mut query) };
+             dyn_fb_queried.p_next = std::ptr::null_mut();
+@@ -966,6 +972,7 @@ impl Device {
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+         let core = Arc::new(Core {
++            worker_start: options.worker_start,
+             instance,
+             physical: raw,
+             device,
+@@ -1380,6 +1387,15 @@ pub(crate) fn start(
+     name: &str,
+     counters: &Counters,
+     body: impl FnOnce() + Send + 'static,
++) -> std::io::Result<thread::JoinHandle<()>> {
++    start_with_setup(name, counters, None, body)
++}
++
++fn start_with_setup(
++    name: &str,
++    counters: &Counters,
++    setup: Option<Arc<dyn Fn() + Send + Sync>>,
++    body: impl FnOnce() + Send + 'static,
+ ) -> std::io::Result<thread::JoinHandle<()>> {
+     let counters = counters.clone();
+     // Nothing is sent: the thread drops `holding` once it holds its slot, or as it unwinds.
+@@ -1388,6 +1404,9 @@ pub(crate) fn start(
+         .name(name.to_string())
+         .spawn(move || {
+             let _slot = counters.thread_started();
++            if let Some(setup) = setup {
++                setup();
++            }
+             drop(holding);
+             body();
+         })?;
+@@ -1401,7 +1420,8 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
+     let ending = Ending(Arc::clone(&ended));
+     let core = Arc::clone(core);
+     let counters = core.counters.clone();
+-    let handle = start(name, &counters, move || {
++    let setup = core.worker_start.clone();
++    let handle = start_with_setup(name, &counters, setup, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+@@ -2006,3 +2026,41 @@ mod opt_b1_device_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod worker_start_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn setup_runs_before_ready_and_body_once() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let setup_calls = Arc::clone(&calls);
++        let body_calls = Arc::clone(&calls);
++        let setup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
++            assert_eq!(setup_calls.fetch_add(1, Ordering::SeqCst), 0);
++        });
++        let counters = Counters::new();
++        let thread = start_with_setup("worker-start-test", &counters, Some(setup), move || {
++            assert_eq!(body_calls.fetch_add(1, Ordering::SeqCst), 1);
++        })
++        .unwrap();
++        assert!(calls.load(Ordering::SeqCst) >= 1);
++        thread.join().unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++    }
++
++    #[test]
++    fn default_start_keeps_existing_body_and_join() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let body_calls = Arc::clone(&calls);
++        let counters = Counters::new();
++        start("default-start-test", &counters, move || {
++            body_calls.fetch_add(1, Ordering::SeqCst);
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 0021a614417c2bc8b3def40f879e4e5dbe375b42..be3a1e3032dccc85090aee04af9a5d8ef96503d9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1286,6 +1286,7 @@ field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFea
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_cap	pub pipeline_cache_cap: Option<u64>
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_dir	pub pipeline_cache_dir: Option<PathBuf>
+ field	metal2vulkan-runtime::DeviceOptions.stage_memory_ceiling	pub stage_memory_ceiling: u64
++field	metal2vulkan-runtime::DeviceOptions.worker_start	pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::fd::OwnedFd
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::windows::io::OwnedHandle
+ field	metal2vulkan-runtime::Export.memory_type	pub memory_type: u32
