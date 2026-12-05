@@ -1260,6 +1260,7 @@ static void waitForResource(id resource);
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
 @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
+@property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on RGBA16Float (0: none)
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
 @property(nonatomic) NmbTextureDescriptor descriptor;
 @property(nonatomic,strong) NBBuffer *buffer;
@@ -1503,6 +1504,10 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
 // mode is approximated (the texels it stores, their neighbours' mean between).
 static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
 static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
+// Carry GPU-owned Apple XR10 textures and render/tile pipelines on RGBA16Float (115) when the backend
+// does not support ExtendedRange textures or blended XR10 render pipelines directly.
+static bool isXr10Format(uint64_t format) {return format==550 || format==552 || format==554 || format==555 || format==576 || format==577;}
+static uint64_t xr10Carrier(uint64_t format) {(void)format;return 115 /* MTLPixelFormatRGBA16Float */;}
 struct PvrtcColor {float r,g,b,a;};
 static int pvrtc45(int v) {return (v<<1)|(v>>3);}
 static int pvrtc35(int v) {return (v<<2)|(v>>1);}
@@ -1642,7 +1647,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 }
 - (void)countUse {if(surfaceUseCmdbufEnabled())return;if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
-- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:(_xr10?_xr10:_descriptor.format));}
 - (NSUInteger)width {return _descriptor.width;}
 - (NSUInteger)height {return _descriptor.height;}
 - (NSUInteger)depth {return _descriptor.depth;}
@@ -1675,21 +1680,29 @@ NB_RESOURCE_SPI
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
- return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
+ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
+ NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
+ if(v && origXr10)v.xr10=origXr10;
+ return (id<MTLTexture>)v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
+ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
+ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
  return (id<MTLTexture>)v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
+ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
+ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
  return (id<MTLTexture>)v;
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
@@ -5583,7 +5596,8 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
  for(unsigned i=0;i<8;i++) {
   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+  const uint64_t fmt=isXr10Format((uint64_t)a.pixelFormat)?xr10Carrier((uint64_t)a.pixelFormat):(uint64_t)a.pixelFormat;
+  p->colors[i]={fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
@@ -5976,6 +5990,7 @@ static char dvmMemoryReleaseKey;
 }
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
@@ -5997,6 +6012,7 @@ static char dvmMemoryReleaseKey;
  }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
@@ -6220,8 +6236,8 @@ static void fillBaseLimits(id device);
 // A descriptor the runtime refuses answers {0, 0}, as Metal answers one it makes no texture of.
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor descriptor;uint64_t answer[2]={0,0};
- if(textureDescriptor(d,&descriptor)&&!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
-  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());
+ if(textureDescriptor(d,&descriptor)){if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);if(!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
+  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());}
  if(iconMetalTrace()) {
   static std::atomic<unsigned> queries{0};
   if(queries.fetch_add(1)<64)GLOG(@"native-metal: heap query fmt %lu %lux%lu L%lu usage %#lx options %#lx optimized %d -> %#llx@%#llx descriptor %p",
@@ -6305,6 +6321,7 @@ static void fillBaseLimits(id device);
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
  if(gLogTextures && textureLogTurn())
   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
@@ -6314,6 +6331,7 @@ static void fillBaseLimits(id device);
  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
  return (id<MTLTexture>)texture;
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
@@ -6652,7 +6670,7 @@ static void reportUnreadableLibrary(NSString *path) {
  if(!tile){if(error)*error=nbError(@"tile pipeline: foreign or missing tile function");return nil;}
  NmbTilePipelineDescriptor p={};
  p.tile=tile.handle;
- for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;
+ for(unsigned i=0;i<8;i++){const uint64_t f=(uint64_t)d.colorAttachments[i].pixelFormat;p.formats[i]=isXr10Format(f)?xr10Carrier(f):f;}
  p.samples=singleSample()?1:d.rasterSampleCount;
  p.threadgroup_matches_tile=d.threadgroupSizeMatchesTileSize;
  p.max_threads=d.maxTotalThreadsPerThreadgroup;
