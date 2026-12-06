@@ -1633,7 +1633,7 @@ unsafe fn specialized(library: *mut NmbLibrary, name: *const c_char, constants: 
         if zero_rest {
             let generic = get(library)?.0.new_function_with_name(name).map_err(e("function"))?;
             for (key, constant) in generic.function_constants_dictionary().map_err(e("function constants"))? {
-                if values.by_name.contains_key(&key) || values.by_index.contains_key(&constant.index()) {
+                if values.by_name.contains_key(key) || values.by_index.contains_key(&constant.index()) {
                     continue;
                 }
                 let ty = constant.data_type();
@@ -3701,7 +3701,7 @@ pub extern "C" fn nmb_function_constant_at(function: *const NmbFunction, at: u32
                                            data_type: *mut u64, required: *mut bool) -> bool {
     guard(false, || {
         let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
-        let (key, constant) = constants.iter().nth(at as usize).ok_or("no such constant")?;
+        let (key, constant) = constants.get(at as usize).ok_or("no such constant")?;
         if name.is_null() || capacity == 0 || index.is_null() || data_type.is_null() || required.is_null() {
             return Err("null out".into());
         }
@@ -3723,7 +3723,7 @@ pub extern "C" fn nmb_function_constant_at(function: *const NmbFunction, at: u32
 pub extern "C" fn nmb_function_constant_name_size(function: *const NmbFunction, at: u32) -> usize {
     guard(0, || {
         let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
-        Ok(constants.iter().nth(at as usize).ok_or("no such constant")?.0.len() + 1)
+        Ok(constants.get(at as usize).ok_or("no such constant")?.0.len() + 1)
     })
 }
 #[unsafe(no_mangle)]
