@@ -9,6 +9,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +82,9 @@ extern "C" {
 const char *nmb_last_error(void) { return gLastErr; }
 const char *nmb_runtime_build(void) { return "mock-m48-wave1"; }
 NmbDevice *nmb_device_open(const char *, const char *) { return new NmbDevice{1}; }
+NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*)(void)) {
+    return nmb_device_open(loader, cache);
+}
 void nmb_device_release(NmbDevice *d) { delete d; }
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size) {
     if (out && size) strlcpy(out, "MockAdreno740", size);
@@ -134,7 +139,7 @@ static const struct { const char *name; uint32_t kind; } kSelectors[] = {
     {"readWriteTextureSupport", NMB_ANSWER_COUNT},
     {"supportsTexture2DMultisampleArray", NMB_ANSWER_FLAG},
     {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
-    {"supportsFamily:", NMB_ANSWER_FLAG_ARG},
+    {"supportsFamily:", NMB_ANSWER_FLAG_SIGNED_ARG},
 };
 const char *nmb_device_answer_selector(size_t index, uint32_t *kind) {
     if (index >= sizeof(kSelectors) / sizeof(kSelectors[0])) return nullptr;
@@ -418,6 +423,14 @@ int main() {
         setenv("NATIVE_METAL_INLINE", "1", 1);
         id<MTLDevice> dev = native_bridge_metal_open("fake-vulkan", "/tmp", 0x5143, onMissing);
         CHECK(dev != nil, "device opened");
+
+        SEL sparse = sel_registerName("supportsPlacementSparse");
+        CHECK([dev respondsToSelector:sparse], "placement sparse query exists");
+        CHECK(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sparse), "placement sparse is unsupported");
+        for (NSUInteger point = 0; point != 5; ++point)
+            CHECK(![dev supportsCounterSampling:(MTLCounterSamplingPoint)point], "counter sampling is unsupported");
+        Method family = class_getInstanceMethod(object_getClass(dev), @selector(supportsFamily:));
+        CHECK(family && strcmp(method_getTypeEncoding(family), "B24@0:8q16") == 0, "family argument uses signed encoding");
 
         // 1. NBDevice: newCommandQueueWithDescriptor:
         CHECK([dev respondsToSelector:@selector(newCommandQueueWithDescriptor:)], "respondsTo newCommandQueueWithDescriptor:");
