@@ -6972,7 +6972,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  uint64_t preCacheFiles=0,preCacheBytes=0,preCacheUptimeUs=nowUs();
  if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
  gMissing=missing;gInFlight=[NSMutableSet set];
- if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
+ configureShaderDiskCache(cache && *cache ? std::string(cache) : std::string());
+ if(cache && *cache) gCacheRoot=cache;
  const bool renderStderr=diagOn() && nativeIsRenderServer();
  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
   const std::string path=gCacheRoot+"/runtime-stderr.log";
