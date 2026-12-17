@@ -1,12 +1,14 @@
 # AdrenoMetal
 
+> **Deprecated / Legacy Fallback:** Active UniXNU ports should use `UniXNU/NativeMetal` (direct AIR -> NIR -> IR3 -> PM4) instead of this legacy `metal2vulkan` + Turnip bridge. This repository is kept only as a legacy fallback and historical reference.
+
 Metal frontend through `UniXNU/metal2vulkan` and Turnip.
 
 ## Translator and runtime
 
-This repository targets the `UniXNU/metal2vulkan` fork (`development` branch, pinned in `UniXNU/scripts/data/gpu-metal-vulkan-inputs.json` at `87a869f7fc4b73265d4812c40d8cccb6a83c7b17`, based on upstream `steelbrain/metal2vulkan` `0c9db4976504d3eba5898506098e7ec00b7418dc`).
+This repository targets the `UniXNU/metal2vulkan` fork (`development` branch, pinned in `UniXNU/scripts/data/gpu-metal-vulkan-inputs.json` at `87a869f7fc4b73265d4812c40d8cccb6a83c7b17`, based on upstream `steelbrain/metal2vulkan` `0c9db4976504d3eba5898506098e7ec00b7418dc`), together with the 15 carried runtime patch files under `bridge/patches/` (`0001-runtime-phase1-observation.patch` through `0096-consumer-worker-start.patch`).
 
-The five UniXNU runtime and translator changes are maintained directly in `UniXNU/metal2vulkan` rather than as carried files under `bridge/patches/`:
+The five base UniXNU translator and runtime changes maintained directly in `UniXNU/metal2vulkan` are:
 
 - Nonpresenting Vulkan instance creation without surface or swapchain requirements for native scanout.
 - Deferred native display scheduling after the final driver submission so display fence capture includes the current frame.
