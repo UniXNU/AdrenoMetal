@@ -70,8 +70,18 @@ inline std::string writerDirectory() {
 
 // Call before the first Vulkan device is opened, including the optional smoke path.
 inline void configureShaderDiskCache(const std::string &root) {
-    if (root.empty()) return;
-    const std::string ir3 = root + "/ir3";
-    mkdir(ir3.c_str(), 0700);
-    if (access(ir3.c_str(), W_OK) == 0) setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
+    if (!root.empty()) {
+        const std::string ir3 = root + "/ir3";
+        const bool permitted = sandbox_check(getpid(), nullptr, 0) != 1 ||
+            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, ir3.c_str()) == 0;
+        if (permitted) {
+            mkdir(ir3.c_str(), 0700);
+            if (access(ir3.c_str(), W_OK) == 0) {
+                setenv("MESA_SHADER_CACHE_DIR", ir3.c_str(), 0);
+                return;
+            }
+        }
+    }
+    // Keep Mesa from probing $HOME/.cache when the process sandbox offers no writable cache dir.
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
 }

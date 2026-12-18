@@ -433,7 +433,7 @@ static Result run(Marker &&mark, const char *libraryPath) {
     // an admitted selector. The shader cache uses the same writable per-user directory as the Metal runtime.
     setenv("TU_DARWIN_SERVICE", "IOAcceleratorES", 0);
     const std::string sharedCache = sharedShaderCacheDirectory();
-    if (!sharedCache.empty()) configureShaderDiskCache(sharedCache);
+    configureShaderDiskCache(sharedCache);
     // Concurrent binning (BV running ahead of BR) is a performance feature; its barriers make BR wait for BV timestamps. int-058's
     // first fill hung with the ring stopped inside the IB (no fault), before the kernel framed IBs for both threads. Keep it off
     // until a run with the framing has passed.
