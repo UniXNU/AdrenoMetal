@@ -1886,13 +1886,14 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
 @property(nonatomic,strong) NSData *bitCodeHashData;
 @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
 @end
-@interface NBFunctionConstant : NSObject
+@interface NBFunctionConstant : MTLFunctionConstant
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) MTLDataType type;
 @property(nonatomic) NSUInteger index;
-@property(nonatomic,getter=isRequired) BOOL required;
+@property(nonatomic) BOOL required;
 @end
 @implementation NBFunctionConstant
+@synthesize name=_name,type=_type,index=_index,required=_required;
 @end
 @interface NBFunctionAttribute : NSObject
 @property(nonatomic,copy) NSString *name;
