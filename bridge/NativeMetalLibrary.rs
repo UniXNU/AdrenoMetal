@@ -7,7 +7,6 @@ use metal2vulkan::library::{FunctionConstantValues, Library as AirLibrary};
 use metal2vulkan::metal::{FunctionType, PatchType};
 use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction};
 use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties};
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub struct Library(AirLibrary);
@@ -49,6 +48,7 @@ pub struct Function {
     descriptor: FunctionDescriptor,
     linked_name: Option<String>,
     properties: OnceLock<Result<FunctionProperties, Error>>,
+    constants: OnceLock<Result<Box<[(String, FunctionConstant)]>, Error>>,
 }
 
 impl Function {
@@ -57,6 +57,7 @@ impl Function {
             descriptor: FunctionDescriptor::new(function),
             linked_name: None,
             properties: OnceLock::new(),
+            constants: OnceLock::new(),
         }
     }
 
@@ -113,13 +114,17 @@ impl Function {
             .map(|p| p.stage_input_attributes().map(<[Attribute]>::to_vec))
     }
 
-    pub fn function_constants_dictionary(
-        &self,
-    ) -> Result<BTreeMap<String, FunctionConstant>, Error> {
+    /// The bridge reads count, name size and value separately for the same immutable AIR.
+    pub fn function_constants_dictionary(&self) -> Result<&[(String, FunctionConstant)], Error> {
         if self.descriptor.specialized {
-            Ok(BTreeMap::new())
-        } else {
-            self.descriptor.function.function_constants_dictionary()
+            return Ok(&[]);
         }
+        self.constants
+            .get_or_init(|| {
+                self.descriptor.function.function_constants_dictionary()
+                    .map(|constants| constants.into_iter().collect())
+            })
+            .as_deref()
+            .map_err(Clone::clone)
     }
 }

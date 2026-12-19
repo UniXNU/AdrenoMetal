@@ -173,7 +173,7 @@ trait Candidate: Send + Sync {
 }
 
 /// A kind of resource the bridge can make again from its description.
-pub trait Kind: Clone + Send + Sync + 'static {
+pub trait Kind: Sized + Send + Sync + 'static {
     /// What the resource was made of.
     type Recipe: Send + Sync + 'static;
     fn make(device: &Device, recipe: &Self::Recipe) -> Result<Self, String>;
@@ -237,8 +237,8 @@ fn discardable(state: PurgeableState) -> bool {
 }
 
 struct Slot<T> {
-    /// The runtime object; `None` while the resource is discarded.
-    object: Option<T>,
+    /// Calls retain the placement as a unit after releasing the slot lock.
+    object: Option<Arc<T>>,
     /// The state Metal answers: the runtime's own, but Empty while `lost`.
     state: PurgeableState,
     /// When the state last changed, or the resource was last placed again by a use.
@@ -281,7 +281,7 @@ impl<T: Kind> Cell<T> {
     }
 
     /// The object, placed again where it was discarded: the use of a resource whose caller did not set NonVolatile first.
-    fn live(&self) -> Result<T, String> {
+    fn live(&self) -> Result<Arc<T>, String> {
         if let Some(object) = &lock(&self.slot).object {
             return Ok(object.clone());
         }
@@ -290,7 +290,7 @@ impl<T: Kind> Cell<T> {
     }
 
     /// The object where the resource has one, placing nothing.
-    fn peek(&self) -> Option<T> {
+    fn peek(&self) -> Option<Arc<T>> {
         lock(&self.slot).object.clone()
     }
 
@@ -316,7 +316,7 @@ impl<T: Kind> Cell<T> {
                 counts.again[how].fetch_add(1, Relaxed);
                 counts.again_bytes[how].fetch_add(self.bytes, Relaxed);
                 counts.out_bytes.fetch_sub(self.bytes, Relaxed);
-                slot.object = Some(made);
+                slot.object = Some(Arc::new(made));
                 slot.since = Instant::now();
                 self.out.store(false, SeqCst);
                 self.list();
@@ -357,7 +357,7 @@ impl<T: Kind> Cell<T> {
             }
         }
         // Not lost: the resource has its object, and its state is the runtime's.
-        let object = slot.object.clone().expect("a resource whose contents were not discarded has its object");
+        let object = slot.object.as_ref().expect("a resource whose contents were not discarded has its object");
         let answer = object.state(requested)?;
         // What the runtime keeps: Volatile asked of an Empty object stays Empty.
         let now = match requested {
@@ -476,7 +476,7 @@ impl Drop for Tie {
 /// retain, so a discard made while the call runs leaves the call's object whole).
 pub enum Live<'a, T> {
     Fixed(&'a T),
-    Placed(T),
+    Placed(Arc<T>),
 }
 
 impl<T> std::ops::Deref for Live<'_, T> {
@@ -514,7 +514,7 @@ impl<T: Kind> Resource<T> {
             return Resource::Fixed(object, None);
         }
         let bytes = object.bytes();
-        let slot = Slot { object: Some(object), state: PurgeableState::NonVolatile, since: Instant::now(), lost: false };
+        let slot = Slot { object: Some(Arc::new(object)), state: PurgeableState::NonVolatile, since: Instant::now(), lost: false };
         Resource::Kept(Arc::new_cyclic(|me| Cell {
             purge: Arc::clone(purge),
             recipe,
