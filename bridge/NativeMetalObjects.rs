@@ -734,9 +734,9 @@ pub(crate) const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("supportsTextureSampleCount:", 3),
     ("supportsVertexAmplificationCount:", 3),
     ("supportsRasterizationRateMapWithLayerCount:", 3),
-    ("supportsFamily:", 3),
+    ("supportsFamily:", 4),
     ("supportsPrimitiveType:", 3),
-    ("supportsTextureWriteRoundingMode:", 3),
+    ("supportsTextureWriteRoundingMode:", 4),
 ];
 
 /// Every selector `nmb_device_answer` takes, with its kind, as C strings.

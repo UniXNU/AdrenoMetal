@@ -6104,6 +6104,8 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 @end
 static void fillBaseLimits(id device);
 @implementation NBDeviceMethods
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point {(void)point;return NO;}
+- (BOOL)supportsPlacementSparse {return NO;}
 - (NSString *)name {return gName;}
 // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
 // shader processors count as eight cores, which only sizes MPS's kernel choices.
@@ -6180,7 +6182,7 @@ static void fillBaseLimits(id device);
  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
 }
 // The options only choose Apple's event storage; the event is the same.
-- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle {
  if(!handle || ![handle isKindOfClass:[MTLSharedEventHandle class]])return nil;
  const mach_port_t port=handle.eventPort;
@@ -6769,8 +6771,9 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 }
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
-static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
-static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
+static BOOL signedFlagArgAnswer(id,SEL cmd,NSInteger arg) {return askAnswer(cmd,(NSUInteger)arg)!=0;}
+static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
   Dl_info caller;
   if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
@@ -6856,11 +6859,12 @@ static void installAnswers(Class cls) {
    class_addMethod(cls,sel,kind==NMB_ANSWER_COUNT?(IMP)countAnswer:(IMP)flagAnswer,kind==NMB_ANSWER_COUNT?"Q16@0:8":"B16@0:8");
    break;
   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
+  case NMB_ANSWER_FLAG_SIGNED_ARG: class_addMethod(cls,sel,(IMP)signedFlagArgAnswer,"B24@0:8q16");break;
   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
   }
  }
  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
-  gFamilyAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(family);
+  gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
   method_setImplementation(family,(IMP)familyForCaller);
  }
  if(Method sampleCount=class_getInstanceMethod(cls,@selector(supportsTextureSampleCount:))) {

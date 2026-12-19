@@ -118,7 +118,7 @@ static const struct { const char *name; uint32_t kind; } kSelectors[] = {
     {"readWriteTextureSupport", NMB_ANSWER_COUNT},
     {"supportsTexture2DMultisampleArray", NMB_ANSWER_FLAG},
     {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
-    {"supportsFamily:", NMB_ANSWER_FLAG_ARG},
+    {"supportsFamily:", NMB_ANSWER_FLAG_SIGNED_ARG},
 };
 const char *nmb_device_answer_selector(size_t index, uint32_t *kind) {
     if (index >= sizeof(kSelectors) / sizeof(kSelectors[0])) return nullptr;
