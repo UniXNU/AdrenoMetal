@@ -2084,6 +2084,15 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
  handler(function,error);
 }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
+ (void)pipelineLibrary;
+ return [self newFunctionWithName:name constantValues:values error:error];
+}
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary
+                     completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+ (void)pipelineLibrary;
+ [self newFunctionWithName:name constantValues:values completionHandler:handler];
+}
 - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
 // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
